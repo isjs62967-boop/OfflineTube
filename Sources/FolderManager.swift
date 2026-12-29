@@ -23,6 +23,9 @@ final class FolderManager: ObservableObject {
     @Published var photoAuthorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var isAutoGalleryEnabled: Bool = true
     @Published var isScanning: Bool = false
+    @Published var isHydratingMetadata: Bool = false
+    @Published var hydrationCompleted: Int = 0
+    @Published var hydrationTotal: Int = 0
     @Published var statusMessage: String?
 
     private let bookmarkKey = "OfflineTube.SelectedFolderBookmarkData"
@@ -38,7 +41,17 @@ final class FolderManager: ObservableObject {
         photoAuthorizationStatus == .authorized || photoAuthorizationStatus == .limited
     }
 
+    var hasInAppDownloads: Bool {
+        let dir = YouTubeDownloader.downloadsDirectory
+        let contents = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        return contents.contains { file in
+            supportedExtensions.contains((file as NSString).pathExtension.lowercased())
+        }
+    }
+
     var hasAnyContentSource: Bool {
+        !videos.isEmpty ||
+        hasInAppDownloads ||
         selectedFolderURL != nil ||
         !importedGalleryRecords.isEmpty ||
         (isAutoGalleryEnabled && isPhotoAccessAuthorized)
@@ -134,6 +147,55 @@ final class FolderManager: ObservableObject {
         guard isPhotoAccessAuthorized, !isRegisteredPhotoObserver else { return }
         PHPhotoLibrary.shared().register(photoObserver)
         isRegisteredPhotoObserver = true
+    }
+
+    // MARK: - Manual User Match Override (Fixes Inaccurate Covers/Metadata Permanently Offline)
+
+    func applyManualYouTubeMatch(for video: VideoItem, youtubeID: String) async {
+        guard let cached = await MetadataCacheManager.shared.assignManualMatch(
+            forFileName: video.fileName,
+            youtubeID: youtubeID
+        ) else { return }
+
+        let thumbPath = await MetadataCacheManager.shared.thumbnailPath(forFileName: cached.thumbnailFileName)
+
+        if let index = videos.firstIndex(where: { $0.id == video.id }) {
+            var current = videos[index]
+            current.youtubeID = cached.youtubeID
+            if !cached.title.isEmpty { current.title = cached.title }
+            if !cached.authorName.isEmpty { current.authorName = cached.authorName }
+            current.authorURL = cached.authorURL
+            current.descriptionText = cached.descriptionText
+            current.comments = cached.comments ?? []
+            if let thumbPath { current.thumbnailLocalPath = thumbPath }
+            current.needsUserMatch = false
+            videos[index] = current
+        }
+    }
+
+    func markVideoAsLocalOnly(_ video: VideoItem) async {
+        await MetadataCacheManager.shared.markAsLocalOnly(forFileName: video.fileName)
+
+        var localThumb: String?
+        switch video.source {
+        case .localFile(let url):
+            localThumb = await MetadataCacheManager.shared.generateLocalThumbnailIfNeeded(for: url, key: video.fileName).thumbnailPath
+        case .photoLibrary(let localIdentifier):
+            localThumb = await MetadataCacheManager.shared.generatePhotoAssetThumbnailIfNeeded(localIdentifier: localIdentifier, key: localIdentifier).thumbnailPath
+        }
+
+        if let index = videos.firstIndex(where: { $0.id == video.id }) {
+            var current = videos[index]
+            current.youtubeID = nil
+            current.title = YouTubeIDParser.fallbackTitle(from: video.fileName)
+            current.authorName = video.isFromPhotoLibrary ? "Галерея iPhone" : "Локальные видео"
+            current.authorURL = nil
+            current.descriptionText = nil
+            current.comments = []
+            current.thumbnailLocalPath = localThumb
+            current.needsUserMatch = false
+            videos[index] = current
+        }
     }
 
     // MARK: - Manual Gallery Import (Optional PHPickerViewController)
@@ -318,8 +380,6 @@ final class FolderManager: ObservableObject {
         videos.first(where: { $0.id == id })
     }
 
-    /// Returns up to 15 shuffled recommendations: prioritizes other videos by the same author,
-    /// followed by the remaining videos from the full Gallery / Folder library (100% offline).
     func randomRecommendations(for currentVideo: VideoItem, limit: Int = 15) -> [VideoItem] {
         let others = videos.filter { $0.id != currentVideo.id }
         let sameAuthor = others.filter { $0.authorName == currentVideo.authorName }.shuffled()
@@ -327,7 +387,7 @@ final class FolderManager: ObservableObject {
         return Array((sameAuthor + otherAuthors).prefix(limit))
     }
 
-    // MARK: - Combined Reload & 3-Step Metadata Hydration
+    // MARK: - Combined Reload (Downloads + Full Gallery + Optional Folder) & Parallel Hydration
 
     func refresh() async {
         photoAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -342,13 +402,20 @@ final class FolderManager: ObservableObject {
 
         var combinedItems: [VideoItem] = []
 
-        // 1. Automatically fetch ALL videos from iPhone Gallery (plus any manually picked records, deduplicated)
+        // 1. Videos downloaded directly inside OfflineTube (Documents/OfflineTubeDownloads)
+        let downloadedItems = await buildFolderVideoItems(
+            in: YouTubeDownloader.downloadsDirectory,
+            defaultAuthor: "Загруженные видео"
+        )
+        combinedItems.append(contentsOf: downloadedItems)
+
+        // 2. Automatically fetch ALL videos from iPhone Gallery (zero-copy)
         let galleryItems = await buildAllGalleryVideoItems()
         combinedItems.append(contentsOf: galleryItems)
 
-        // 2. Build items from selected Files folder (if any)
+        // 3. Videos from user-selected Files folder (if any)
         if let folderURL = selectedFolderURL {
-            let folderItems = await buildFolderVideoItems(in: folderURL)
+            let folderItems = await buildFolderVideoItems(in: folderURL, defaultAuthor: "Локальные видео")
             combinedItems.append(contentsOf: folderItems)
         }
 
@@ -362,7 +429,7 @@ final class FolderManager: ObservableObject {
         let itemsToEnrich = combinedItems
         metadataHydrationTask = Task { [weak self] in
             guard let self else { return }
-            await self.hydrateMetadata(for: itemsToEnrich)
+            await self.hydrateMetadataInParallel(for: itemsToEnrich)
         }
     }
 
@@ -380,7 +447,6 @@ final class FolderManager: ObservableObject {
 
         guard autoEnabled || !manualRecords.isEmpty else { return [] }
 
-        // Scan PHAsset metadata off the main thread so large libraries (hundreds of videos) stay silky smooth
         let scannedAssets: [ScannedPhotoAssetInfo] = await Task.detached(priority: .userInitiated) {
             var collected: [ScannedPhotoAssetInfo] = []
             var seenIDs = Set<String>()
@@ -439,8 +505,10 @@ final class FolderManager: ObservableObject {
 
         for info in scannedAssets {
             let cachedMappedID = await MetadataCacheManager.shared.cachedVideoID(forLookupKey: info.originalFilename)
-            var resolvedYouTubeID = cachedMappedID
-                ?? YouTubeIDParser.extractVideoID(from: info.originalFilename)
+            let isIgnored = await MetadataCacheManager.shared.isIgnoredLookup(forFileName: info.originalFilename)
+            var resolvedYouTubeID = isIgnored
+                ? nil
+                : (cachedMappedID ?? YouTubeIDParser.extractVideoID(from: info.originalFilename))
 
             var title: String?
             var authorName: String?
@@ -449,7 +517,7 @@ final class FolderManager: ObservableObject {
             var comments: [VideoComment] = []
             var thumbnailLocalPath: String?
 
-            if let cached = await MetadataCacheManager.shared.cachedMetadata(
+            if !isIgnored, let cached = await MetadataCacheManager.shared.cachedMetadata(
                 forFileName: info.originalFilename,
                 explicitYouTubeID: resolvedYouTubeID
             ) {
@@ -466,6 +534,7 @@ final class FolderManager: ObservableObject {
                 thumbnailLocalPath = await MetadataCacheManager.shared.localGeneratedThumbnailPath(forVideoKey: info.localIdentifier)
             }
 
+            let needsUserMatch = await MetadataCacheManager.shared.isUncertainLookup(forFileName: info.originalFilename)
             let resolvedTitle = (title?.isEmpty == false ? title! : YouTubeIDParser.fallbackTitle(from: info.originalFilename))
             let resolvedAuthor = (authorName?.isEmpty == false ? authorName! : "Галерея iPhone")
 
@@ -480,14 +549,15 @@ final class FolderManager: ObservableObject {
                 descriptionText: descriptionText,
                 comments: comments,
                 thumbnailLocalPath: thumbnailLocalPath,
-                durationSeconds: info.duration
+                durationSeconds: info.duration,
+                needsUserMatch: needsUserMatch
             ))
         }
 
         return items
     }
 
-    private func buildFolderVideoItems(in folderURL: URL) async -> [VideoItem] {
+    private func buildFolderVideoItems(in folderURL: URL, defaultAuthor: String) async -> [VideoItem] {
         let extensions = supportedExtensions
         let scannedResult = await Task.detached(priority: .userInitiated) { () -> (urls: [URL], jsonMap: [String: LocalVideosJSONEntry]) in
             let fm = FileManager.default
@@ -521,10 +591,11 @@ final class FolderManager: ObservableObject {
                 ?? scannedResult.jsonMap[stem.lowercased()]
                 ?? (parsedYouTubeID.flatMap { scannedResult.jsonMap[$0.lowercased()] })
 
+            let isIgnored = await MetadataCacheManager.shared.isIgnoredLookup(forFileName: fileName)
             let cachedMappedID = await MetadataCacheManager.shared.cachedVideoID(forLookupKey: fileName)
-            var effectiveYouTubeID = jsonEntry?.resolvedVideoID
-                ?? cachedMappedID
-                ?? parsedYouTubeID
+            var effectiveYouTubeID = isIgnored
+                ? nil
+                : (jsonEntry?.resolvedVideoID ?? cachedMappedID ?? parsedYouTubeID)
 
             var title = jsonEntry?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
             if title?.isEmpty ?? true { title = nil }
@@ -541,7 +612,7 @@ final class FolderManager: ObservableObject {
                 }
             }
 
-            if let cached = await MetadataCacheManager.shared.cachedMetadata(
+            if !isIgnored, let cached = await MetadataCacheManager.shared.cachedMetadata(
                 forFileName: fileName,
                 explicitYouTubeID: effectiveYouTubeID
             ) {
@@ -561,8 +632,9 @@ final class FolderManager: ObservableObject {
                 thumbnailLocalPath = await MetadataCacheManager.shared.localGeneratedThumbnailPath(forVideoKey: fileName)
             }
 
+            let needsUserMatch = await MetadataCacheManager.shared.isUncertainLookup(forFileName: fileName)
             let resolvedTitle = title ?? YouTubeIDParser.fallbackTitle(from: fileName)
-            let resolvedAuthor = authorName ?? "Локальные видео"
+            let resolvedAuthor = authorName ?? defaultAuthor
 
             initialItems.append(VideoItem(
                 id: fileURL.path,
@@ -575,89 +647,173 @@ final class FolderManager: ObservableObject {
                 descriptionText: descriptionText,
                 comments: comments,
                 thumbnailLocalPath: thumbnailLocalPath,
-                durationSeconds: nil
+                durationSeconds: nil,
+                needsUserMatch: needsUserMatch
             ))
         }
 
         return initialItems
     }
 
-    private func hydrateMetadata(for items: [VideoItem]) async {
-        for item in items {
-            if Task.isCancelled { return }
+    // MARK: - 5x Faster Parallel Metadata Hydration with Live Progress
 
-            var updatedYouTubeID = item.youtubeID
-            var updatedTitle = item.title
-            var updatedAuthor = item.authorName
-            var updatedAuthorURL = item.authorURL
-            var updatedDescription = item.descriptionText
-            var updatedComments = item.comments
-            var updatedThumbPath = item.thumbnailLocalPath
-            var updatedDuration = item.durationSeconds
+    private struct HydratedUpdate: Sendable {
+        let itemID: String
+        let youtubeID: String?
+        let title: String
+        let authorName: String
+        let authorURL: String?
+        let descriptionText: String?
+        let comments: [VideoComment]
+        let thumbnailLocalPath: String?
+        let durationSeconds: Double?
+        let needsUserMatch: Bool
+    }
 
-            // 1. Run 3-step YouTube resolution (Step 1: URL -> Step 2: Bare ID -> Step 3: Title Search)
-            if let cached = await MetadataCacheManager.shared.resolveAndCacheMetadata(
-                forFileName: item.fileName,
-                explicitYouTubeID: item.youtubeID
-            ) {
-                updatedYouTubeID = cached.youtubeID
-                if !cached.title.isEmpty { updatedTitle = cached.title }
-                if !cached.authorName.isEmpty { updatedAuthor = cached.authorName }
-                if let url = cached.authorURL { updatedAuthorURL = url }
-                if let desc = cached.descriptionText { updatedDescription = desc }
-                if let fetchedComments = cached.comments { updatedComments = fetchedComments }
-                if let thumbPath = await MetadataCacheManager.shared.thumbnailPath(forFileName: cached.thumbnailFileName) {
-                    updatedThumbPath = thumbPath
+    private func hydrateMetadataInParallel(for items: [VideoItem]) async {
+        guard !items.isEmpty else {
+            isHydratingMetadata = false
+            hydrationCompleted = 0
+            hydrationTotal = 0
+            return
+        }
+
+        isHydratingMetadata = true
+        hydrationCompleted = 0
+        hydrationTotal = items.count
+
+        defer {
+            isHydratingMetadata = false
+        }
+
+        let maxConcurrency = 5
+        var nextIndex = 0
+
+        await withTaskGroup(of: HydratedUpdate?.self) { group in
+            let initialBatch = min(maxConcurrency, items.count)
+            for _ in 0..<initialBatch {
+                let item = items[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    await Self.hydrateSingleItem(item)
                 }
             }
 
-            // 2. Compute duration / fallback frame thumbnail locally if needed
-            if updatedThumbPath == nil || updatedDuration == nil {
-                switch item.source {
-                case .localFile(let fileURL):
-                    let localInfo = await MetadataCacheManager.shared.generateLocalThumbnailIfNeeded(
-                        for: fileURL,
-                        key: item.fileName
-                    )
-                    if updatedThumbPath == nil { updatedThumbPath = localInfo.thumbnailPath }
-                    if updatedDuration == nil { updatedDuration = localInfo.duration }
+            for await update in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return
+                }
 
-                case .photoLibrary(let localIdentifier):
-                    let photoInfo = await MetadataCacheManager.shared.generatePhotoAssetThumbnailIfNeeded(
-                        localIdentifier: localIdentifier,
-                        key: localIdentifier
-                    )
-                    if updatedThumbPath == nil { updatedThumbPath = photoInfo.thumbnailPath }
-                    if updatedDuration == nil { updatedDuration = photoInfo.duration }
+                hydrationCompleted += 1
+                if let update {
+                    applyHydratedUpdate(update)
+                }
+
+                if nextIndex < items.count {
+                    let nextItem = items[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await Self.hydrateSingleItem(nextItem)
+                    }
                 }
             }
+        }
+    }
 
-            if Task.isCancelled { return }
+    nonisolated private static func hydrateSingleItem(_ item: VideoItem) async -> HydratedUpdate? {
+        if Task.isCancelled { return nil }
 
-            if let index = videos.firstIndex(where: { $0.id == item.id }) {
-                var current = videos[index]
-                let changed =
-                    current.youtubeID != updatedYouTubeID ||
-                    current.title != updatedTitle ||
-                    current.authorName != updatedAuthor ||
-                    current.authorURL != updatedAuthorURL ||
-                    current.descriptionText != updatedDescription ||
-                    current.comments != updatedComments ||
-                    current.thumbnailLocalPath != updatedThumbPath ||
-                    current.durationSeconds != updatedDuration
+        var updatedYouTubeID = item.youtubeID
+        var updatedTitle = item.title
+        var updatedAuthor = item.authorName
+        var updatedAuthorURL = item.authorURL
+        var updatedDescription = item.descriptionText
+        var updatedComments = item.comments
+        var updatedThumbPath = item.thumbnailLocalPath
+        var updatedDuration = item.durationSeconds
+        var updatedNeedsUserMatch = item.needsUserMatch
 
-                if changed {
-                    current.youtubeID = updatedYouTubeID
-                    current.title = updatedTitle
-                    current.authorName = updatedAuthor
-                    current.authorURL = updatedAuthorURL
-                    current.descriptionText = updatedDescription
-                    current.comments = updatedComments
-                    current.thumbnailLocalPath = updatedThumbPath
-                    current.durationSeconds = updatedDuration
-                    videos[index] = current
-                }
+        // 1. 3-step YouTube resolution (with optional Gemini / DeepSeek AI disambiguation)
+        let resolution = await MetadataCacheManager.shared.resolveAndCacheMetadata(
+            forFileName: item.fileName,
+            explicitYouTubeID: item.youtubeID,
+            durationSeconds: item.durationSeconds
+        )
+
+        updatedNeedsUserMatch = resolution.needsUserMatch
+        if let cached = resolution.metadata {
+            updatedYouTubeID = cached.youtubeID
+            if !cached.title.isEmpty { updatedTitle = cached.title }
+            if !cached.authorName.isEmpty { updatedAuthor = cached.authorName }
+            if let url = cached.authorURL { updatedAuthorURL = url }
+            if let desc = cached.descriptionText { updatedDescription = desc }
+            if let fetchedComments = cached.comments { updatedComments = fetchedComments }
+            if let thumbPath = await MetadataCacheManager.shared.thumbnailPath(forFileName: cached.thumbnailFileName) {
+                updatedThumbPath = thumbPath
             }
+        }
+
+        // 2. Local fallback frame thumbnail & duration
+        if updatedThumbPath == nil || updatedDuration == nil {
+            switch item.source {
+            case .localFile(let fileURL):
+                let localInfo = await MetadataCacheManager.shared.generateLocalThumbnailIfNeeded(
+                    for: fileURL,
+                    key: item.fileName
+                )
+                if updatedThumbPath == nil { updatedThumbPath = localInfo.thumbnailPath }
+                if updatedDuration == nil { updatedDuration = localInfo.duration }
+
+            case .photoLibrary(let localIdentifier):
+                let photoInfo = await MetadataCacheManager.shared.generatePhotoAssetThumbnailIfNeeded(
+                    localIdentifier: localIdentifier,
+                    key: localIdentifier
+                )
+                if updatedThumbPath == nil { updatedThumbPath = photoInfo.thumbnailPath }
+                if updatedDuration == nil { updatedDuration = photoInfo.duration }
+            }
+        }
+
+        return HydratedUpdate(
+            itemID: item.id,
+            youtubeID: updatedYouTubeID,
+            title: updatedTitle,
+            authorName: updatedAuthor,
+            authorURL: updatedAuthorURL,
+            descriptionText: updatedDescription,
+            comments: updatedComments,
+            thumbnailLocalPath: updatedThumbPath,
+            durationSeconds: updatedDuration,
+            needsUserMatch: updatedNeedsUserMatch
+        )
+    }
+
+    private func applyHydratedUpdate(_ update: HydratedUpdate) {
+        guard let index = videos.firstIndex(where: { $0.id == update.itemID }) else { return }
+        var current = videos[index]
+        let changed =
+            current.youtubeID != update.youtubeID ||
+            current.title != update.title ||
+            current.authorName != update.authorName ||
+            current.authorURL != update.authorURL ||
+            current.descriptionText != update.descriptionText ||
+            current.comments != update.comments ||
+            current.thumbnailLocalPath != update.thumbnailLocalPath ||
+            current.durationSeconds != update.durationSeconds ||
+            current.needsUserMatch != update.needsUserMatch
+
+        if changed {
+            current.youtubeID = update.youtubeID
+            current.title = update.title
+            current.authorName = update.authorName
+            current.authorURL = update.authorURL
+            current.descriptionText = update.descriptionText
+            current.comments = update.comments
+            current.thumbnailLocalPath = update.thumbnailLocalPath
+            current.durationSeconds = update.durationSeconds
+            current.needsUserMatch = update.needsUserMatch
+            videos[index] = current
         }
     }
 

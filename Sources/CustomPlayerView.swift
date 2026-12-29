@@ -680,6 +680,10 @@ struct PlayerSettingsSheetView: View {
 
     var showLibrarySection: Bool = false
 
+    @State private var isTestingAI: Bool = false
+    @State private var aiTestResult: String?
+    @State private var aiTestSucceeded: Bool = false
+
     var body: some View {
         NavigationStack {
             List {
@@ -735,6 +739,99 @@ struct PlayerSettingsSheetView: View {
                     } label: {
                         Label("Автоскрытие кнопок", systemImage: "eye.slash")
                     }
+                }
+                .listRowBackground(OfflineTubeTheme.surface)
+
+                Section {
+                    Picker(selection: $settings.selectedAIProvider) {
+                        ForEach(AIProvider.allCases) { provider in
+                            Text(provider.displayName).tag(provider)
+                        }
+                    } label: {
+                        Label("ИИ-модель для обложек", systemImage: "sparkles")
+                    }
+
+                    if settings.selectedAIProvider == .gemini {
+                        HStack {
+                            SecureField("Gemini API ключ", text: $settings.geminiAPIKey)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            Button("Вставить") {
+                                if let pasted = UIPasteboard.general.string {
+                                    settings.geminiAPIKey = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(OfflineTubeTheme.accentRed)
+                        }
+
+                        TextField("Модель Gemini (напр. gemini-3.5-flash)", text: $settings.geminiModelName)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .font(.footnote.monospaced())
+                    } else if settings.selectedAIProvider == .deepseek {
+                        HStack {
+                            SecureField("DeepSeek API ключ", text: $settings.deepseekAPIKey)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            Button("Вставить") {
+                                if let pasted = UIPasteboard.general.string {
+                                    settings.deepseekAPIKey = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(OfflineTubeTheme.accentRed)
+                        }
+
+                        TextField("Модель DeepSeek (напр. deepseek-flash)", text: $settings.deepseekModelName)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .font(.footnote.monospaced())
+                    }
+
+                    if settings.selectedAIProvider != .none {
+                        Button {
+                            Task {
+                                isTestingAI = true
+                                aiTestResult = nil
+                                let snapshot = PlayerSettingsManager.readAIConfigSnapshot()
+                                let res = await AIService.shared.testConnection(config: snapshot)
+                                switch res {
+                                case .success(let msg):
+                                    aiTestSucceeded = true
+                                    aiTestResult = msg
+                                case .failure(let err):
+                                    aiTestSucceeded = false
+                                    aiTestResult = err.localizedDescription
+                                }
+                                isTestingAI = false
+                            }
+                        } label: {
+                            HStack {
+                                if isTestingAI {
+                                    ProgressView()
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "checkmark.shield")
+                                }
+                                Text(isTestingAI ? "Проверка подключения..." : "Проверить API-ключ")
+                            }
+                            .foregroundColor(.white)
+                        }
+                        .disabled(isTestingAI || !settings.isActiveAIConfigured)
+
+                        if let aiTestResult {
+                            Text(aiTestResult)
+                                .font(.caption)
+                                .foregroundColor(aiTestSucceeded ? .green : .orange)
+                        }
+                    }
+                } header: {
+                    Text("ИИ-помощник (Gemini / DeepSeek)")
+                } footer: {
+                    Text("ИИ помогает точно определять обложки и ролики YouTube по нечётким именам файлов. API-ключи хранятся только локально на вашем iPhone.")
                 }
                 .listRowBackground(OfflineTubeTheme.surface)
 

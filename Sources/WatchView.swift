@@ -14,6 +14,7 @@ struct WatchView: View {
     @State private var isDescriptionExpanded: Bool = false
     @State private var showingCommentsSheet: Bool = false
     @State private var showingPlayerSettingsSheet: Bool = false
+    @State private var showingMatchPickerSheet: Bool = false
 
     init(initialVideo: VideoItem, onSelectAuthor: @escaping (String) -> Void) {
         self.initialVideo = initialVideo
@@ -69,8 +70,12 @@ struct WatchView: View {
 
                             HStack(spacing: 8) {
                                 Label(
-                                    liveVideo.isFromPhotoLibrary ? "Галерея iPhone" : "Локальный файл",
-                                    systemImage: liveVideo.isFromPhotoLibrary ? "photo.on.rectangle" : "folder"
+                                    liveVideo.isDownloadedInApp
+                                        ? "Скачано в OfflineTube"
+                                        : (liveVideo.isFromPhotoLibrary ? "Галерея iPhone" : "Локальный файл"),
+                                    systemImage: liveVideo.isDownloadedInApp
+                                        ? "arrow.down.circle.fill"
+                                        : (liveVideo.isFromPhotoLibrary ? "photo.on.rectangle" : "folder")
                                 )
                                 if let ytID = liveVideo.youtubeID {
                                     Text("•")
@@ -80,6 +85,19 @@ struct WatchView: View {
                                     Text("•")
                                     Text(duration)
                                 }
+                                Spacer(minLength: 4)
+                                Button {
+                                    showingMatchPickerSheet = true
+                                } label: {
+                                    Label(liveVideo.needsUserMatch ? "Уточнить" : "Обложка", systemImage: "wand.and.stars")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundColor(liveVideo.needsUserMatch ? .black : .white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(liveVideo.needsUserMatch ? Color.yellow : OfflineTubeTheme.surface)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
                             .font(.caption)
                             .foregroundColor(OfflineTubeTheme.secondaryText)
@@ -207,6 +225,11 @@ struct WatchView: View {
         }
         .sheet(isPresented: $showingPlayerSettingsSheet) {
             PlayerSettingsSheetView(showLibrarySection: false)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showingMatchPickerSheet) {
+            VideoMatchPickerView(video: liveVideo)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }

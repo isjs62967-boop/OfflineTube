@@ -10,6 +10,8 @@ struct FeedView: View {
     @State private var showingFolderPicker: Bool = false
     @State private var showingPhotoPicker: Bool = false
     @State private var showingSettingsSheet: Bool = false
+    @State private var showingDownloadSheet: Bool = false
+    @State private var videoToMatch: VideoItem?
     @State private var navigationPath = NavigationPath()
 
     private var filteredVideos: [VideoItem] {
@@ -47,12 +49,21 @@ struct FeedView: View {
                 }
 
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button {
+                        showingDownloadSheet = true
+                    } label: {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(OfflineTubeTheme.accentRed)
+                    }
+                    .accessibilityLabel("Скачать видео с YouTube")
+
                     if folderManager.hasAnyContentSource {
                         Button {
                             folderManager.shuffleFeed()
                         } label: {
                             Image(systemName: "shuffle")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(.white)
                         }
                         .accessibilityLabel("Перемешать ленту")
@@ -62,7 +73,7 @@ struct FeedView: View {
                         showingFolderPicker = true
                     } label: {
                         Image(systemName: "folder.badge.gearshape")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(.white)
                     }
                     .accessibilityLabel("Выбрать папку с видео")
@@ -71,10 +82,10 @@ struct FeedView: View {
                         showingSettingsSheet = true
                     } label: {
                         Image(systemName: "gearshape")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(.white)
                     }
-                    .accessibilityLabel("Настройки плеера")
+                    .accessibilityLabel("Настройки плеера и ИИ")
                 }
             }
             .navigationDestination(for: VideoItem.self) { video in
@@ -104,13 +115,27 @@ struct FeedView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .sheet(isPresented: $showingDownloadSheet) {
+                DownloadVideoSheetView {
+                    Task {
+                        await folderManager.refresh()
+                    }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $videoToMatch) { video in
+                VideoMatchPickerView(video: video)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
         }
     }
 
     private var emptySourcesState: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 18) {
             Image(systemName: "play.rectangle.on.rectangle.fill")
-                .font(.system(size: 64))
+                .font(.system(size: 62))
                 .foregroundColor(OfflineTubeTheme.accentRed)
 
             VStack(spacing: 8) {
@@ -119,7 +144,7 @@ struct FeedView: View {
                     .foregroundColor(.white)
                     .multilineTextAlignment(.center)
 
-                Text("Разрешите доступ к Галерее iPhone, чтобы все ваши видео автоматически загрузились в ленту, рекомендации, каналы и плеер без копирования файлов.")
+                Text("Загрузите все видео из Галереи iPhone, скачайте ролик прямо по ссылке YouTube или выберите локальную папку.")
                     .font(.subheadline)
                     .foregroundColor(OfflineTubeTheme.secondaryText)
                     .multilineTextAlignment(.center)
@@ -134,7 +159,7 @@ struct FeedView: View {
                     .padding(.horizontal, 24)
             }
 
-            VStack(spacing: 12) {
+            VStack(spacing: 11) {
                 if folderManager.photoAuthorizationStatus == .denied || folderManager.photoAuthorizationStatus == .restricted {
                     Button {
                         if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -173,11 +198,11 @@ struct FeedView: View {
                 }
 
                 Button {
-                    showingPhotoPicker = true
+                    showingDownloadSheet = true
                 } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "plus.rectangle.on.rectangle")
-                        Text("Выбрать видео вручную")
+                        Image(systemName: "arrow.down.circle.fill")
+                        Text("Скачать видео с YouTube")
                             .fontWeight(.semibold)
                     }
                     .foregroundColor(.white)
@@ -202,7 +227,7 @@ struct FeedView: View {
                     .clipShape(Capsule())
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, 4)
         }
         .padding()
     }
@@ -235,6 +260,28 @@ struct FeedView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
+            // Live parallel hydration progress bar
+            if folderManager.isHydratingMetadata && folderManager.hydrationTotal > 0 {
+                VStack(spacing: 4) {
+                    HStack {
+                        Text("Подгрузка обложек и метаданных")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(OfflineTubeTheme.secondaryText)
+                        Spacer()
+                        Text("\(folderManager.hydrationCompleted) / \(folderManager.hydrationTotal)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundColor(.white)
+                    }
+                    ProgressView(
+                        value: Double(folderManager.hydrationCompleted),
+                        total: Double(max(folderManager.hydrationTotal, 1))
+                    )
+                    .tint(OfflineTubeTheme.accentRed)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
+
             if let status = folderManager.statusMessage {
                 Text(status)
                     .font(.caption)
@@ -246,7 +293,7 @@ struct FeedView: View {
             ScrollView {
                 LazyVStack(spacing: 20) {
                     if folderManager.isScanning && folderManager.videos.isEmpty {
-                        ProgressView("Загрузка видео из Галереи...")
+                        ProgressView("Загрузка видео...")
                             .tint(.white)
                             .foregroundColor(OfflineTubeTheme.secondaryText)
                             .padding(.top, 60)
@@ -259,7 +306,7 @@ struct FeedView: View {
                                 .font(.headline)
                                 .foregroundColor(.white)
                             if searchText.isEmpty {
-                                Text("Сохраните видео в Галерею iPhone или выберите папку с .mp4, .mov, .m4v")
+                                Text("Скачайте видео по ссылке YouTube, сохраните ролики в Галерею или выберите папку")
                                     .font(.subheadline)
                                     .foregroundColor(OfflineTubeTheme.secondaryText)
                                     .multilineTextAlignment(.center)
@@ -276,6 +323,9 @@ struct FeedView: View {
                                 },
                                 onSelectAuthor: {
                                     navigationPath.append(AuthorRoute(authorName: video.authorName))
+                                },
+                                onFixMatch: {
+                                    videoToMatch = video
                                 }
                             )
                         }
@@ -297,23 +347,43 @@ struct AuthorRoute: Hashable {
     let authorName: String
 }
 
-// MARK: - Reusable YouTube-Style Video Card
+// MARK: - Reusable YouTube-Style Video Card (With Manual Cover / Video Disambiguation)
 
 struct VideoCardView: View {
     let video: VideoItem
     let onSelectVideo: () -> Void
     let onSelectAuthor: () -> Void
+    var onFixMatch: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button(action: onSelectVideo) {
-                VideoThumbnailView(
-                    thumbnailPath: video.thumbnailLocalPath,
-                    durationSeconds: video.durationSeconds,
-                    cornerRadius: 12
-                )
+            ZStack(alignment: .topTrailing) {
+                Button(action: onSelectVideo) {
+                    VideoThumbnailView(
+                        thumbnailPath: video.thumbnailLocalPath,
+                        durationSeconds: video.durationSeconds,
+                        cornerRadius: 12
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if video.needsUserMatch, let onFixMatch {
+                    Button(action: onFixMatch) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "questionmark.circle.fill")
+                            Text("Уточнить ролик")
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.yellow)
+                        .clipShape(Capsule())
+                        .shadow(color: .black.opacity(0.45), radius: 4, y: 2)
+                    }
+                    .padding(8)
+                }
             }
-            .buttonStyle(.plain)
 
             HStack(alignment: .top, spacing: 12) {
                 Button(action: onSelectAuthor) {
@@ -339,6 +409,19 @@ struct VideoCardView: View {
                             .lineLimit(1)
                     }
                     .buttonStyle(.plain)
+                }
+
+                if let onFixMatch {
+                    Button(action: onFixMatch) {
+                        Image(systemName: "ellipsis")
+                            .rotationEffect(.degrees(90))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(OfflineTubeTheme.secondaryText)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Уточнить обложку и ролик")
                 }
             }
             .padding(.horizontal, 4)

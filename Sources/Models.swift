@@ -10,6 +10,47 @@ enum OfflineTubeTheme {
     static let accentRed = Color(red: 1.0, green: 0.0, blue: 0.2)
 }
 
+// MARK: - AI Provider Selection (Keys Stored Locally on Device Only)
+
+enum AIProvider: String, CaseIterable, Identifiable, Codable {
+    case none = "none"
+    case gemini = "gemini"
+    case deepseek = "deepseek"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: return "Выключен (локальный поиск)"
+        case .gemini: return "Gemini 3.5 Flash"
+        case .deepseek: return "DeepSeek V4.1 Flash (1214)"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .none: return "Локально"
+        case .gemini: return "Gemini"
+        case .deepseek: return "DeepSeek"
+        }
+    }
+}
+
+// MARK: - YouTube Search Candidate (For User Choice & AI Disambiguation)
+
+struct YouTubeSearchCandidate: Identifiable, Hashable, Codable {
+    var id: String { videoID }
+    let videoID: String
+    let title: String
+    let authorName: String
+    let durationText: String?
+    let thumbnailURLString: String
+
+    var thumbnailURL: URL? {
+        URL(string: thumbnailURLString)
+    }
+}
+
 // MARK: - Video Source
 
 enum VideoSource: Equatable, Hashable {
@@ -50,6 +91,7 @@ struct VideoItem: Identifiable, Hashable {
     var comments: [VideoComment]
     var thumbnailLocalPath: String?
     var durationSeconds: Double?
+    var needsUserMatch: Bool = false
 
     var youtubeWatchURL: String? {
         guard let youtubeID, !youtubeID.isEmpty else { return nil }
@@ -61,6 +103,13 @@ struct VideoItem: Identifiable, Hashable {
         return false
     }
 
+    var isDownloadedInApp: Bool {
+        if case .localFile(let url) = source {
+            return url.path.contains("OfflineTubeDownloads")
+        }
+        return false
+    }
+
     static func == (lhs: VideoItem, rhs: VideoItem) -> Bool {
         lhs.id == rhs.id &&
         lhs.youtubeID == rhs.youtubeID &&
@@ -69,7 +118,8 @@ struct VideoItem: Identifiable, Hashable {
         lhs.descriptionText == rhs.descriptionText &&
         lhs.comments == rhs.comments &&
         lhs.thumbnailLocalPath == rhs.thumbnailLocalPath &&
-        lhs.durationSeconds == rhs.durationSeconds
+        lhs.durationSeconds == rhs.durationSeconds &&
+        lhs.needsUserMatch == rhs.needsUserMatch
     }
 
     func hash(into hasher: inout Hasher) {
@@ -101,11 +151,13 @@ struct CachedVideoMetadata: Codable, Equatable {
     let updatedAt: Date
 }
 
-// MARK: - Persisted Cache Store (Supports v1 dictionary and v2 with title/file lookup map)
+// MARK: - Persisted Cache Store
 
 struct PersistedMetadataStore: Codable {
     var videosByID: [String: CachedVideoMetadata]
     var videoIDByLookupKey: [String: String]
+    var uncertainLookupKeys: Set<String>?
+    var ignoredLookupKeys: Set<String>?
 }
 
 // MARK: - Optional videos.json Entry
@@ -182,19 +234,19 @@ struct YouTubeOEmbedResponse: Codable {
     }
 }
 
-// MARK: - 3-Step YouTube Lookup Classifier (Step 1: URL -> Step 2: Bare/Embedded ID -> Step 3: Title Search)
+// MARK: - 3-Step YouTube Lookup Classifier
 
 enum YouTubeLookupCandidate: Equatable {
     case directURL(videoID: String)
     case bareOrEmbeddedID(videoID: String, fallbackSearchTitle: String)
     case titleSearch(query: String)
+    case cameraOrSystemRecording
 }
 
 enum YouTubeIDParser {
     private static let idPattern = "[A-Za-z0-9_-]{11}"
     private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
 
-    /// Strips `.mp4`, `.mov`, `.m4v` (or any path extension) cleanly from originalFilename.
     static func stripVideoExtension(from fileName: String) -> String {
         let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
         let ext = (trimmed as NSString).pathExtension.lowercased()
@@ -204,7 +256,6 @@ enum YouTubeIDParser {
         return trimmed
     }
 
-    /// Cleans a filename stem into a readable search query / display title (replaces `_` with spaces).
     static func cleanSearchTitle(from fileName: String) -> String {
         let stem = stripVideoExtension(from: fileName)
         let replaced = stem
@@ -214,10 +265,32 @@ enum YouTubeIDParser {
         return replaced.isEmpty ? fileName : replaced
     }
 
-    /// Classifies a filename strictly in 3-step priority:
-    /// 1) Direct YouTube URL (standard or escaped like `https_youtu.be_<ID>`)
-    /// 2) Bare 11-char ID or bracketed/hyphen-suffixed ID (`[ID]`, `(ID)`, `-ID`)
-    /// 3) Text title search on YouTube
+    /// Detects standard iPhone camera / screen recording filenames that shouldn't be searched on YouTube.
+    static func isLikelyCameraOrSystemRecording(_ stem: String) -> Bool {
+        let upper = stem.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let patterns = [
+            #"^IMG[_ -]?\d+$"#,
+            #"^MOV[_ -]?\d+$"#,
+            #"^VID[_ -]?\d+([_-]\d+)?$"#,
+            #"^MVI[_ -]?\d+$"#,
+            #"^RPREPLAY[_ -].*$"#,
+            #"^FULLSIZERENDER(\s*\(\d+\))?$"#,
+            #"^TRIM\.[A-F0-9-]+$"#,
+            #"^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$"#,
+            #"^\d{4}[-_]\d{2}[-_]\d{2}[ _-]\d{2}[-_]\d{2}[-_]\d{2}$"#,
+            #"^VIDEO[_ -][0-9A-F]{6,}$"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(upper.startIndex..<upper.endIndex, in: upper)
+                if regex.firstMatch(in: upper, options: [], range: range) != nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     static func classify(fileName: String) -> YouTubeLookupCandidate {
         let stem = stripVideoExtension(from: fileName)
         let cleanTitle = cleanSearchTitle(from: fileName)
@@ -225,6 +298,11 @@ enum YouTubeIDParser {
         // STEP 1: Direct YouTube URL (standard or filename-escaped)
         if let urlID = extractIDFromDirectURL(in: stem) {
             return .directURL(videoID: urlID)
+        }
+
+        // Skip obvious camera/system recordings before Step 2/3
+        if isLikelyCameraOrSystemRecording(stem) {
+            return .cameraOrSystemRecording
         }
 
         // STEP 2: Bare 11-char Video ID or embedded in brackets / after hyphen
@@ -236,14 +314,25 @@ enum YouTubeIDParser {
         return .titleSearch(query: cleanTitle)
     }
 
-    /// Synchronous convenience extractor for Step 1 & Step 2 only.
+    /// Extracts video ID from a pasted YouTube link or bare 11-char ID (used by Downloader & Manual Picker).
+    static func extractVideoIDFromUserInput(_ input: String) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let urlID = extractIDFromDirectURL(in: trimmed) {
+            return urlID
+        }
+        if matchesExactID(trimmed) {
+            return trimmed
+        }
+        return nil
+    }
+
     static func extractVideoID(from fileName: String) -> String? {
         switch classify(fileName: fileName) {
         case .directURL(let id):
             return id
         case .bareOrEmbeddedID(let id, _):
             return id
-        case .titleSearch:
+        case .titleSearch, .cameraOrSystemRecording:
             return nil
         }
     }
@@ -254,6 +343,22 @@ enum YouTubeIDParser {
 
     static func fallbackTitle(from fileName: String) -> String {
         cleanSearchTitle(from: fileName)
+    }
+
+    /// Computes normalized token overlap score (0.0...1.0) to judge if a search result matches a filename well.
+    static func titleSimilarityScore(query: String, candidateTitle: String) -> Double {
+        let qTokens = significantTokens(from: query)
+        let cTokens = significantTokens(from: candidateTitle)
+        guard !qTokens.isEmpty, !cTokens.isEmpty else { return 0 }
+        let overlap = qTokens.intersection(cTokens).count
+        return Double(overlap) / Double(min(qTokens.count, cTokens.count))
+    }
+
+    private static func significantTokens(from text: String) -> Set<String> {
+        let lowered = text.lowercased()
+        let cleaned = lowered.replacingOccurrences(of: #"[^\p{L}\p{N}\s]"#, with: " ", options: .regularExpression)
+        let parts = cleaned.split(whereSeparator: \.isWhitespace).map(String.init)
+        return Set(parts.filter { $0.count >= 2 })
     }
 
     // MARK: - Private Step 1 & Step 2 Helpers
@@ -273,12 +378,10 @@ enum YouTubeIDParser {
     }
 
     private static func extractBareOrEmbeddedID(in text: String) -> String? {
-        // 2a. Entire stem is exactly 11 valid YouTube ID chars (e.g. bJrEwFlmaq0.mp4)
         if matchesExactID(text) && isPlausibleYouTubeID(text, strictWordCheck: false) {
             return text
         }
 
-        // 2b. Bracketed IDs: [dQw4w9WgXcQ] or (dQw4w9WgXcQ)
         let bracketPatterns = [
             #"\[([A-Za-z0-9_-]{11})\]"#,
             #"\(([A-Za-z0-9_-]{11})\)"#
@@ -289,7 +392,6 @@ enum YouTubeIDParser {
             }
         }
 
-        // 2c. Hyphen-suffixed yt-dlp style ID at end of filename: "Some Title-dQw4w9WgXcQ"
         if let candidate = firstCapturedGroup(in: text, pattern: #"-([A-Za-z0-9_-]{11})$"#),
            matchesExactID(candidate),
            isPlausibleYouTubeID(candidate, strictWordCheck: true) {
@@ -319,19 +421,15 @@ enum YouTubeIDParser {
         return regex?.firstMatch(in: value, options: [], range: range) != nil
     }
 
-    /// Avoids misclassifying plain English words (like "PlayStation") after a hyphen as a YouTube ID
-    /// while still accepting real 11-char IDs (and any false positive in Step 2 also falls back to Step 3).
     private static func isPlausibleYouTubeID(_ value: String, strictWordCheck: Bool) -> Bool {
         guard !strictWordCheck else {
             let hasDigit = value.rangeOfCharacter(from: .decimalDigits) != nil
             let hasSymbol = value.contains("_") || value.contains("-")
             let uppercaseCount = value.filter(\.isUppercase).count
             let lowercaseCount = value.filter(\.isLowercase).count
-            // Real YouTube IDs almost always contain digits, symbols, or non-TitleCase mixed casing
             if hasDigit || hasSymbol { return true }
             return uppercaseCount >= 2 && lowercaseCount >= 2 && !value.first!.isUppercase
         }
-        // Reject obvious camera default names like IMG_1234567 (no, 11 chars can be IMG_0001234 -> keep cautious)
         if value.uppercased().hasPrefix("IMG_") || value.uppercased().hasPrefix("VID_") || value.uppercased().hasPrefix("MOV_") {
             return false
         }
@@ -357,6 +455,13 @@ enum FormattingHelper {
 
     static func videoCountLabel(_ count: Int) -> String {
         "\(count) видео"
+    }
+
+    static func formatFileSize(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useMB, .useGB, .useKB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: bytes)
     }
 }
 
@@ -403,12 +508,13 @@ struct AuthorAvatarView: View {
     }
 }
 
-// MARK: - Persistent Player Settings
+// MARK: - Persistent Player & AI Settings (Device-Local Only)
 
 @MainActor
 final class PlayerSettingsManager: ObservableObject {
     private let defaults = UserDefaults.standard
 
+    // Player settings
     @Published var autoLoadAllGalleryVideos: Bool {
         didSet { defaults.set(autoLoadAllGalleryVideos, forKey: Keys.autoLoadAllGalleryVideos) }
     }
@@ -434,6 +540,23 @@ final class PlayerSettingsManager: ObservableObject {
         didSet { defaults.set(showRemainingTime, forKey: Keys.showRemainingTime) }
     }
 
+    // AI Matching Settings (API keys entered on device, never hardcoded in repo)
+    @Published var selectedAIProvider: AIProvider {
+        didSet { defaults.set(selectedAIProvider.rawValue, forKey: Keys.selectedAIProvider) }
+    }
+    @Published var geminiAPIKey: String {
+        didSet { defaults.set(geminiAPIKey, forKey: Keys.geminiAPIKey) }
+    }
+    @Published var geminiModelName: String {
+        didSet { defaults.set(geminiModelName, forKey: Keys.geminiModelName) }
+    }
+    @Published var deepseekAPIKey: String {
+        didSet { defaults.set(deepseekAPIKey, forKey: Keys.deepseekAPIKey) }
+    }
+    @Published var deepseekModelName: String {
+        didSet { defaults.set(deepseekModelName, forKey: Keys.deepseekModelName) }
+    }
+
     static let availableSeekIntervals: [Int] = [5, 10, 15, 30]
     static let availableAutoHideOptions: [(label: String, value: Double)] = [
         ("2 сек", 2.0),
@@ -442,7 +565,7 @@ final class PlayerSettingsManager: ObservableObject {
         ("Никогда", 0.0)
     ]
 
-    private enum Keys {
+    enum Keys {
         static let autoLoadAllGalleryVideos = "OfflineTube.Settings.autoLoadAllGalleryVideos"
         static let autoplayNext = "OfflineTube.Settings.autoplayNext"
         static let loopVideo = "OfflineTube.Settings.loopVideo"
@@ -451,6 +574,12 @@ final class PlayerSettingsManager: ObservableObject {
         static let controlsAutoHideSeconds = "OfflineTube.Settings.controlsAutoHideSeconds"
         static let keepScreenAwake = "OfflineTube.Settings.keepScreenAwake"
         static let showRemainingTime = "OfflineTube.Settings.showRemainingTime"
+
+        static let selectedAIProvider = "OfflineTube.AI.selectedProvider"
+        static let geminiAPIKey = "OfflineTube.AI.geminiAPIKey"
+        static let geminiModelName = "OfflineTube.AI.geminiModelName"
+        static let deepseekAPIKey = "OfflineTube.AI.deepseekAPIKey"
+        static let deepseekModelName = "OfflineTube.AI.deepseekModelName"
     }
 
     init() {
@@ -471,6 +600,25 @@ final class PlayerSettingsManager: ObservableObject {
 
         self.keepScreenAwake = defaults.object(forKey: Keys.keepScreenAwake) as? Bool ?? true
         self.showRemainingTime = defaults.object(forKey: Keys.showRemainingTime) as? Bool ?? false
+
+        let savedProviderRaw = defaults.string(forKey: Keys.selectedAIProvider) ?? AIProvider.none.rawValue
+        self.selectedAIProvider = AIProvider(rawValue: savedProviderRaw) ?? .none
+
+        self.geminiAPIKey = defaults.string(forKey: Keys.geminiAPIKey) ?? ""
+        self.geminiModelName = defaults.string(forKey: Keys.geminiModelName) ?? "gemini-3.5-flash"
+        self.deepseekAPIKey = defaults.string(forKey: Keys.deepseekAPIKey) ?? ""
+        self.deepseekModelName = defaults.string(forKey: Keys.deepseekModelName) ?? "deepseek-flash"
+    }
+
+    var isActiveAIConfigured: Bool {
+        switch selectedAIProvider {
+        case .none:
+            return false
+        case .gemini:
+            return !geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .deepseek:
+            return !deepseekAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     var backwardIconName: String {
@@ -490,5 +638,34 @@ final class PlayerSettingsManager: ObservableObject {
         default: return "goforward.10"
         }
     }
+
+    /// Snapshot safe to read from background actors.
+    nonisolated static func readAIConfigSnapshot() -> AIConfigSnapshot {
+        let d = UserDefaults.standard
+        let providerRaw = d.string(forKey: Keys.selectedAIProvider) ?? AIProvider.none.rawValue
+        let provider = AIProvider(rawValue: providerRaw) ?? .none
+        return AIConfigSnapshot(
+            provider: provider,
+            geminiAPIKey: (d.string(forKey: Keys.geminiAPIKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            geminiModel: (d.string(forKey: Keys.geminiModelName) ?? "gemini-3.5-flash").trimmingCharacters(in: .whitespacesAndNewlines),
+            deepseekAPIKey: (d.string(forKey: Keys.deepseekAPIKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            deepseekModel: (d.string(forKey: Keys.deepseekModelName) ?? "deepseek-flash").trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
 }
 
+struct AIConfigSnapshot: Sendable {
+    let provider: AIProvider
+    let geminiAPIKey: String
+    let geminiModel: String
+    let deepseekAPIKey: String
+    let deepseekModel: String
+
+    var isConfigured: Bool {
+        switch provider {
+        case .none: return false
+        case .gemini: return !geminiAPIKey.isEmpty
+        case .deepseek: return !deepseekAPIKey.isEmpty
+        }
+    }
+}
