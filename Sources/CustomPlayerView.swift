@@ -37,7 +37,7 @@ final class CustomPlayerController: ObservableObject {
     @Published var isBuffering: Bool = false
     @Published var isScrubbing: Bool = false
 
-    /// Called when the current video finishes playing to the end (used for auto-advance in WatchView).
+    /// Called when the current video finishes playing to the end (used for loop / auto-advance in WatchView).
     var onPlaybackEnded: (() -> Void)?
 
     private var timeObserverToken: Any?
@@ -348,10 +348,12 @@ private final class PlayerLayerUIView: UIView {
 
 private struct AVPlayerLayerRepresentable: UIViewRepresentable {
     let player: AVPlayer
+    let fillScreen: Bool
 
     func makeUIView(context: Context) -> PlayerLayerUIView {
         let view = PlayerLayerUIView()
         view.playerLayer.player = player
+        view.playerLayer.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
         return view
     }
 
@@ -359,17 +361,24 @@ private struct AVPlayerLayerRepresentable: UIViewRepresentable {
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
+        let targetGravity: AVLayerVideoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
+        if uiView.playerLayer.videoGravity != targetGravity {
+            uiView.playerLayer.videoGravity = targetGravity
+        }
     }
 }
 
-// MARK: - CustomPlayerView with Minimalist Overlay & Fullscreen Landscape
+// MARK: - CustomPlayerView with Minimalist Overlay, Player Settings & Fullscreen Landscape
 
 struct CustomPlayerView: View {
     @ObservedObject var controller: CustomPlayerController
+    @EnvironmentObject private var settings: PlayerSettingsManager
+
     let title: String
     @Binding var isFullscreen: Bool
 
     @State private var showControls: Bool = true
+    @State private var showingSettingsSheet: Bool = false
     @State private var hideControlsWorkItem: DispatchWorkItem?
     @State private var scrubValue: Double = 0
 
@@ -377,8 +386,11 @@ struct CustomPlayerView: View {
         ZStack {
             Color.black
 
-            AVPlayerLayerRepresentable(player: controller.player)
-                .ignoresSafeArea(isFullscreen ? .all : [])
+            AVPlayerLayerRepresentable(
+                player: controller.player,
+                fillScreen: settings.fillScreen
+            )
+            .ignoresSafeArea(isFullscreen ? .all : [])
 
             // Transparent interaction surface: single tap toggles controls, long press explicitly does nothing (strictly 1.0x)
             Color.clear
@@ -399,19 +411,33 @@ struct CustomPlayerView: View {
                     .transition(.opacity.animation(.easeInOut(duration: 0.2)))
             }
         }
+        .sheet(isPresented: $showingSettingsSheet) {
+            PlayerSettingsSheetView(showLibrarySection: false)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .onAppear {
+            updateIdleTimer()
             scheduleAutoHide()
         }
         .onDisappear {
             hideControlsWorkItem?.cancel()
+            UIApplication.shared.isIdleTimerDisabled = false
         }
         .onChange(of: controller.isPlaying) { playing in
+            updateIdleTimer()
             if playing {
                 scheduleAutoHide()
             } else {
                 hideControlsWorkItem?.cancel()
                 showControls = true
             }
+        }
+        .onChange(of: settings.keepScreenAwake) { _ in
+            updateIdleTimer()
+        }
+        .onChange(of: settings.controlsAutoHideSeconds) { _ in
+            scheduleAutoHide()
         }
     }
 
@@ -421,39 +447,70 @@ struct CustomPlayerView: View {
                 .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                if isFullscreen {
-                    HStack(spacing: 12) {
+                // Top bar: title (in fullscreen) + loop indicator + player settings gear + exit fullscreen
+                HStack(spacing: 10) {
+                    if isFullscreen {
                         Text(title)
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white)
                             .lineLimit(1)
+                    }
 
-                        Spacer()
+                    Spacer()
 
+                    if settings.loopVideo {
+                        Button {
+                            settings.loopVideo = false
+                            scheduleAutoHide()
+                        } label: {
+                            Image(systemName: "repeat.1")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(OfflineTubeTheme.accentRed)
+                                .padding(8)
+                                .background(Color.black.opacity(0.45))
+                                .clipShape(Circle())
+                        }
+                        .accessibilityLabel("Повтор включён")
+                    }
+
+                    Button {
+                        hideControlsWorkItem?.cancel()
+                        showingSettingsSheet = true
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(8)
+                            .background(Color.black.opacity(0.45))
+                            .clipShape(Circle())
+                    }
+                    .accessibilityLabel("Настройки плеера")
+
+                    if isFullscreen {
                         Button {
                             exitFullscreen()
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 16, weight: .bold))
+                                .font(.system(size: 15, weight: .bold))
                                 .foregroundColor(.white)
-                                .padding(10)
+                                .padding(8)
                                 .background(Color.black.opacity(0.45))
                                 .clipShape(Circle())
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
                 }
+                .padding(.horizontal, isFullscreen ? 20 : 12)
+                .padding(.top, isFullscreen ? 14 : 10)
 
                 Spacer()
 
-                // Center Transport Controls: -10s | Play/Pause | +10s
+                // Center Transport Controls: -N sec | Play/Pause | +N sec
                 HStack(spacing: isFullscreen ? 56 : 40) {
                     Button {
-                        controller.skip(by: -10)
+                        controller.skip(by: -Double(settings.seekIntervalSeconds))
                         scheduleAutoHide()
                     } label: {
-                        Image(systemName: "gobackward.10")
+                        Image(systemName: settings.backwardIconName)
                             .font(.system(size: isFullscreen ? 32 : 26, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(width: 52, height: 52)
@@ -474,10 +531,10 @@ struct CustomPlayerView: View {
                     }
 
                     Button {
-                        controller.skip(by: 10)
+                        controller.skip(by: Double(settings.seekIntervalSeconds))
                         scheduleAutoHide()
                     } label: {
-                        Image(systemName: "goforward.10")
+                        Image(systemName: settings.forwardIconName)
                             .font(.system(size: isFullscreen ? 32 : 26, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(width: 52, height: 52)
@@ -488,14 +545,33 @@ struct CustomPlayerView: View {
 
                 Spacer()
 
-                // Bottom bar: Timecode, Interactive Slider, Fullscreen Button
+                // Bottom bar: Timecode, Interactive Slider, Fill/Fit quick toggle, Fullscreen Button
                 VStack(spacing: 6) {
                     HStack(spacing: 12) {
-                        Text("\(formatTime(controller.isScrubbing ? scrubValue : controller.currentTime)) / \(formatTime(controller.duration))")
-                            .font(.caption.monospacedDigit().weight(.medium))
-                            .foregroundColor(.white)
+                        Button {
+                            settings.showRemainingTime.toggle()
+                            scheduleAutoHide()
+                        } label: {
+                            Text(timecodeLabel)
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .foregroundColor(.white)
+                        }
+                        .buttonStyle(.plain)
 
                         Spacer()
+
+                        Button {
+                            settings.fillScreen.toggle()
+                            scheduleAutoHide()
+                        } label: {
+                            Image(systemName: settings.fillScreen
+                                  ? "rectangle.arrowtriangle.2.inward"
+                                  : "rectangle.arrowtriangle.2.outward")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(6)
+                        }
+                        .accessibilityLabel(settings.fillScreen ? "По размеру экрана" : "Заполнить экран")
 
                         Button {
                             if isFullscreen {
@@ -509,7 +585,7 @@ struct CustomPlayerView: View {
                                   : "arrow.up.left.and.arrow.down.right")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundColor(.white)
-                                .padding(8)
+                                .padding(6)
                         }
                     }
 
@@ -542,6 +618,19 @@ struct CustomPlayerView: View {
         }
     }
 
+    private var timecodeLabel: String {
+        let activeTime = controller.isScrubbing ? scrubValue : controller.currentTime
+        if settings.showRemainingTime && controller.duration > 0 {
+            let remaining = max(0, controller.duration - activeTime)
+            return "-\(formatTime(remaining)) / \(formatTime(controller.duration))"
+        }
+        return "\(formatTime(activeTime)) / \(formatTime(controller.duration))"
+    }
+
+    private func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = controller.isPlaying && settings.keepScreenAwake
+    }
+
     private func toggleControlsVisibility() {
         withAnimation(.easeInOut(duration: 0.2)) {
             showControls.toggle()
@@ -555,7 +644,8 @@ struct CustomPlayerView: View {
 
     private func scheduleAutoHide() {
         hideControlsWorkItem?.cancel()
-        guard controller.isPlaying && !controller.isScrubbing else { return }
+        let delay = settings.controlsAutoHideSeconds
+        guard delay > 0, controller.isPlaying, !controller.isScrubbing, !showingSettingsSheet else { return }
 
         let workItem = DispatchWorkItem {
             withAnimation(.easeInOut(duration: 0.25)) {
@@ -563,7 +653,7 @@ struct CustomPlayerView: View {
             }
         }
         hideControlsWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func enterFullscreen() {
@@ -578,5 +668,128 @@ struct CustomPlayerView: View {
 
     private func formatTime(_ seconds: Double) -> String {
         FormattingHelper.formatDuration(seconds) ?? "0:00"
+    }
+}
+
+// MARK: - Player Settings Sheet (YouTube Dark Style)
+
+struct PlayerSettingsSheetView: View {
+    @EnvironmentObject private var settings: PlayerSettingsManager
+    @EnvironmentObject private var folderManager: FolderManager
+    @Environment(\.dismiss) private var dismiss
+
+    var showLibrarySection: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Воспроизведение") {
+                    Toggle(isOn: $settings.autoplayNext) {
+                        Label("Автопереключение видео", systemImage: "play.circle")
+                    }
+                    .tint(OfflineTubeTheme.accentRed)
+
+                    Toggle(isOn: $settings.loopVideo) {
+                        Label("Повтор видео (зациклить)", systemImage: "repeat")
+                    }
+                    .tint(OfflineTubeTheme.accentRed)
+
+                    Picker(selection: $settings.seekIntervalSeconds) {
+                        ForEach(PlayerSettingsManager.availableSeekIntervals, id: \.self) { sec in
+                            Text("\(sec) сек").tag(sec)
+                        }
+                    } label: {
+                        Label("Шаг перемотки", systemImage: "goforward.10")
+                    }
+
+                    HStack {
+                        Label("Ускорение 2x при удержании", systemImage: "gauge.with.dots.needle.33percent")
+                        Spacer()
+                        Text("Отключено (1.0x)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(OfflineTubeTheme.secondaryText)
+                    }
+                }
+                .listRowBackground(OfflineTubeTheme.surface)
+
+                Section("Экран и интерфейс") {
+                    Toggle(isOn: $settings.fillScreen) {
+                        Label("Заполнять экран (обрезка рамок)", systemImage: "rectangle.arrowtriangle.2.outward")
+                    }
+                    .tint(OfflineTubeTheme.accentRed)
+
+                    Toggle(isOn: $settings.keepScreenAwake) {
+                        Label("Не гасить экран при просмотре", systemImage: "sun.max")
+                    }
+                    .tint(OfflineTubeTheme.accentRed)
+
+                    Toggle(isOn: $settings.showRemainingTime) {
+                        Label("Показывать оставшееся время", systemImage: "clock.arrow.circlepath")
+                    }
+                    .tint(OfflineTubeTheme.accentRed)
+
+                    Picker(selection: $settings.controlsAutoHideSeconds) {
+                        ForEach(PlayerSettingsManager.availableAutoHideOptions, id: \.value) { option in
+                            Text(option.label).tag(option.value)
+                        }
+                    } label: {
+                        Label("Автоскрытие кнопок", systemImage: "eye.slash")
+                    }
+                }
+                .listRowBackground(OfflineTubeTheme.surface)
+
+                if showLibrarySection {
+                    Section("Галерея и библиотека") {
+                        Toggle(
+                            isOn: Binding(
+                                get: { settings.autoLoadAllGalleryVideos },
+                                set: { newValue in
+                                    settings.autoLoadAllGalleryVideos = newValue
+                                    folderManager.setAutoGalleryEnabled(newValue)
+                                }
+                            )
+                        ) {
+                            Label("Автозагрузка всех видео из Галереи", systemImage: "photo.on.rectangle.angled")
+                        }
+                        .tint(OfflineTubeTheme.accentRed)
+
+                        Button {
+                            Task {
+                                await folderManager.refresh()
+                            }
+                        } label: {
+                            Label("Обновить библиотеку сейчас", systemImage: "arrow.clockwise")
+                                .foregroundColor(.white)
+                        }
+
+                        if !folderManager.isPhotoAccessAuthorized {
+                            Button {
+                                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(settingsURL)
+                                }
+                            } label: {
+                                Label("Открыть Настройки доступа к Фото", systemImage: "lock.open")
+                                    .foregroundColor(OfflineTubeTheme.accentRed)
+                            }
+                        }
+                    }
+                    .listRowBackground(OfflineTubeTheme.surface)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(OfflineTubeTheme.background.ignoresSafeArea())
+            .navigationTitle("Настройки плеера")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Готово") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundColor(.white)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }

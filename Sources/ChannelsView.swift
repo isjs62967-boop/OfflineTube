@@ -21,18 +21,33 @@ struct ChannelsView: View {
                     .ignoresSafeArea()
 
                 if !folderManager.hasAnyContentSource {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 14) {
                         Image(systemName: "person.2.slash")
                             .font(.system(size: 46))
                             .foregroundColor(OfflineTubeTheme.secondaryText)
-                        Text("Видео ещё не добавлены")
+                        Text("Галерея ещё не подключена")
                             .font(.headline)
                             .foregroundColor(.white)
-                        Text("Импортируйте видео из Галереи или выберите папку на вкладке «Главная», чтобы увидеть список авторов.")
+                        Text("Разрешите доступ к Галерее iPhone, чтобы все видео и каналы загрузились автоматически.")
                             .font(.subheadline)
                             .foregroundColor(OfflineTubeTheme.secondaryText)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 32)
+
+                        Button {
+                            Task {
+                                await folderManager.requestGalleryAccessAndLoadAll()
+                            }
+                        } label: {
+                            Text("Загрузить все видео из Галереи")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 12)
+                                .background(OfflineTubeTheme.accentRed)
+                                .clipShape(Capsule())
+                        }
+                        .padding(.top, 4)
                     }
                 } else {
                     VStack(spacing: 0) {

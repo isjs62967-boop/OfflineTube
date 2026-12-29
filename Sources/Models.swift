@@ -402,3 +402,93 @@ struct AuthorAvatarView: View {
         .accessibilityHidden(true)
     }
 }
+
+// MARK: - Persistent Player Settings
+
+@MainActor
+final class PlayerSettingsManager: ObservableObject {
+    private let defaults = UserDefaults.standard
+
+    @Published var autoLoadAllGalleryVideos: Bool {
+        didSet { defaults.set(autoLoadAllGalleryVideos, forKey: Keys.autoLoadAllGalleryVideos) }
+    }
+    @Published var autoplayNext: Bool {
+        didSet { defaults.set(autoplayNext, forKey: Keys.autoplayNext) }
+    }
+    @Published var loopVideo: Bool {
+        didSet { defaults.set(loopVideo, forKey: Keys.loopVideo) }
+    }
+    @Published var seekIntervalSeconds: Int {
+        didSet { defaults.set(seekIntervalSeconds, forKey: Keys.seekIntervalSeconds) }
+    }
+    @Published var fillScreen: Bool {
+        didSet { defaults.set(fillScreen, forKey: Keys.fillScreen) }
+    }
+    @Published var controlsAutoHideSeconds: Double {
+        didSet { defaults.set(controlsAutoHideSeconds, forKey: Keys.controlsAutoHideSeconds) }
+    }
+    @Published var keepScreenAwake: Bool {
+        didSet { defaults.set(keepScreenAwake, forKey: Keys.keepScreenAwake) }
+    }
+    @Published var showRemainingTime: Bool {
+        didSet { defaults.set(showRemainingTime, forKey: Keys.showRemainingTime) }
+    }
+
+    static let availableSeekIntervals: [Int] = [5, 10, 15, 30]
+    static let availableAutoHideOptions: [(label: String, value: Double)] = [
+        ("2 сек", 2.0),
+        ("3.5 сек", 3.5),
+        ("5 сек", 5.0),
+        ("Никогда", 0.0)
+    ]
+
+    private enum Keys {
+        static let autoLoadAllGalleryVideos = "OfflineTube.Settings.autoLoadAllGalleryVideos"
+        static let autoplayNext = "OfflineTube.Settings.autoplayNext"
+        static let loopVideo = "OfflineTube.Settings.loopVideo"
+        static let seekIntervalSeconds = "OfflineTube.Settings.seekIntervalSeconds"
+        static let fillScreen = "OfflineTube.Settings.fillScreen"
+        static let controlsAutoHideSeconds = "OfflineTube.Settings.controlsAutoHideSeconds"
+        static let keepScreenAwake = "OfflineTube.Settings.keepScreenAwake"
+        static let showRemainingTime = "OfflineTube.Settings.showRemainingTime"
+    }
+
+    init() {
+        self.autoLoadAllGalleryVideos = defaults.object(forKey: Keys.autoLoadAllGalleryVideos) as? Bool ?? true
+        self.autoplayNext = defaults.object(forKey: Keys.autoplayNext) as? Bool ?? true
+        self.loopVideo = defaults.object(forKey: Keys.loopVideo) as? Bool ?? false
+
+        let savedSeek = defaults.integer(forKey: Keys.seekIntervalSeconds)
+        self.seekIntervalSeconds = Self.availableSeekIntervals.contains(savedSeek) ? savedSeek : 10
+
+        self.fillScreen = defaults.object(forKey: Keys.fillScreen) as? Bool ?? false
+
+        if defaults.object(forKey: Keys.controlsAutoHideSeconds) != nil {
+            self.controlsAutoHideSeconds = defaults.double(forKey: Keys.controlsAutoHideSeconds)
+        } else {
+            self.controlsAutoHideSeconds = 3.5
+        }
+
+        self.keepScreenAwake = defaults.object(forKey: Keys.keepScreenAwake) as? Bool ?? true
+        self.showRemainingTime = defaults.object(forKey: Keys.showRemainingTime) as? Bool ?? false
+    }
+
+    var backwardIconName: String {
+        switch seekIntervalSeconds {
+        case 5: return "gobackward.5"
+        case 15: return "gobackward.15"
+        case 30: return "gobackward.30"
+        default: return "gobackward.10"
+        }
+    }
+
+    var forwardIconName: String {
+        switch seekIntervalSeconds {
+        case 5: return "goforward.5"
+        case 15: return "goforward.15"
+        case 30: return "goforward.30"
+        default: return "goforward.10"
+        }
+    }
+}
+

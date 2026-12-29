@@ -1,12 +1,15 @@
+import Photos
 import SwiftUI
 import UIKit
 
 struct FeedView: View {
     @EnvironmentObject private var folderManager: FolderManager
+    @EnvironmentObject private var playerSettings: PlayerSettingsManager
 
     @State private var searchText: String = ""
     @State private var showingFolderPicker: Bool = false
     @State private var showingPhotoPicker: Bool = false
+    @State private var showingSettingsSheet: Bool = false
     @State private var navigationPath = NavigationPath()
 
     private var filteredVideos: [VideoItem] {
@@ -56,22 +59,22 @@ struct FeedView: View {
                     }
 
                     Button {
-                        showingPhotoPicker = true
-                    } label: {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(.white)
-                    }
-                    .accessibilityLabel("Импортировать видео из Галереи")
-
-                    Button {
                         showingFolderPicker = true
                     } label: {
                         Image(systemName: "folder.badge.gearshape")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(.white)
                     }
                     .accessibilityLabel("Выбрать папку с видео")
+
+                    Button {
+                        showingSettingsSheet = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                    .accessibilityLabel("Настройки плеера")
                 }
             }
             .navigationDestination(for: VideoItem.self) { video in
@@ -96,6 +99,11 @@ struct FeedView: View {
                     folderManager.importFromPhotoLibrary(results: results)
                 }
             }
+            .sheet(isPresented: $showingSettingsSheet) {
+                PlayerSettingsSheetView(showLibrarySection: true)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
         }
     }
 
@@ -111,26 +119,71 @@ struct FeedView: View {
                     .foregroundColor(.white)
                     .multilineTextAlignment(.center)
 
-                Text("Импортируйте видео прямо из Галереи iPhone или выберите локальную папку. Обложки, описания и комментарии подгрузятся по ID и сохранятся для 100% офлайн-просмотра.")
+                Text("Разрешите доступ к Галерее iPhone, чтобы все ваши видео автоматически загрузились в ленту, рекомендации, каналы и плеер без копирования файлов.")
                     .font(.subheadline)
                     .foregroundColor(OfflineTubeTheme.secondaryText)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
             }
 
+            if let status = folderManager.statusMessage {
+                Text(status)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+
             VStack(spacing: 12) {
+                if folderManager.photoAuthorizationStatus == .denied || folderManager.photoAuthorizationStatus == .restricted {
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "gearshape.fill")
+                            Text("Открыть Настройки доступа к Фото")
+                                .fontWeight(.semibold)
+                        }
+                        .foregroundColor(.white)
+                        .frame(maxWidth: 310)
+                        .padding(.vertical, 14)
+                        .background(OfflineTubeTheme.accentRed)
+                        .clipShape(Capsule())
+                    }
+                } else {
+                    Button {
+                        Task {
+                            playerSettings.autoLoadAllGalleryVideos = true
+                            await folderManager.requestGalleryAccessAndLoadAll()
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "photo.on.rectangle.angled")
+                            Text("Загрузить все видео из Галереи")
+                                .fontWeight(.semibold)
+                        }
+                        .foregroundColor(.white)
+                        .frame(maxWidth: 310)
+                        .padding(.vertical, 14)
+                        .background(OfflineTubeTheme.accentRed)
+                        .clipShape(Capsule())
+                    }
+                }
+
                 Button {
                     showingPhotoPicker = true
                 } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                        Text("Импортировать видео из Галереи")
+                        Image(systemName: "plus.rectangle.on.rectangle")
+                        Text("Выбрать видео вручную")
                             .fontWeight(.semibold)
                     }
                     .foregroundColor(.white)
-                    .frame(maxWidth: 300)
-                    .padding(.vertical, 14)
-                    .background(OfflineTubeTheme.accentRed)
+                    .frame(maxWidth: 310)
+                    .padding(.vertical, 13)
+                    .background(OfflineTubeTheme.surface)
                     .clipShape(Capsule())
                 }
 
@@ -143,8 +196,8 @@ struct FeedView: View {
                             .fontWeight(.semibold)
                     }
                     .foregroundColor(.white)
-                    .frame(maxWidth: 300)
-                    .padding(.vertical, 14)
+                    .frame(maxWidth: 310)
+                    .padding(.vertical, 13)
                     .background(OfflineTubeTheme.surface)
                     .clipShape(Capsule())
                 }
@@ -193,7 +246,7 @@ struct FeedView: View {
             ScrollView {
                 LazyVStack(spacing: 20) {
                     if folderManager.isScanning && folderManager.videos.isEmpty {
-                        ProgressView("Загрузка видео...")
+                        ProgressView("Загрузка видео из Галереи...")
                             .tint(.white)
                             .foregroundColor(OfflineTubeTheme.secondaryText)
                             .padding(.top, 60)
@@ -206,7 +259,7 @@ struct FeedView: View {
                                 .font(.headline)
                                 .foregroundColor(.white)
                             if searchText.isEmpty {
-                                Text("Импортируйте ролики из Галереи или выберите папку с .mp4, .mov, .m4v")
+                                Text("Сохраните видео в Галерею iPhone или выберите папку с .mp4, .mov, .m4v")
                                     .font(.subheadline)
                                     .foregroundColor(OfflineTubeTheme.secondaryText)
                                     .multilineTextAlignment(.center)

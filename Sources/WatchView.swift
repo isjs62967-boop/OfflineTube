@@ -2,6 +2,7 @@ import SwiftUI
 
 struct WatchView: View {
     @EnvironmentObject private var folderManager: FolderManager
+    @EnvironmentObject private var settings: PlayerSettingsManager
 
     let initialVideo: VideoItem
     let onSelectAuthor: (String) -> Void
@@ -12,6 +13,7 @@ struct WatchView: View {
     @State private var isFullscreen: Bool = false
     @State private var isDescriptionExpanded: Bool = false
     @State private var showingCommentsSheet: Bool = false
+    @State private var showingPlayerSettingsSheet: Bool = false
 
     init(initialVideo: VideoItem, onSelectAuthor: @escaping (String) -> Void) {
         self.initialVideo = initialVideo
@@ -29,6 +31,13 @@ struct WatchView: View {
 
     private var trimmedDescription: String {
         (liveVideo.descriptionText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var playbackModeStatusLabel: String {
+        if settings.loopVideo {
+            return "Повтор вкл."
+        }
+        return settings.autoplayNext ? "Автопереключение вкл." : "Автопереключение выкл."
     }
 
     var body: some View {
@@ -129,9 +138,17 @@ struct WatchView: View {
 
                                     Spacer()
 
-                                    Text("Автопереключение вкл.")
-                                        .font(.caption2)
+                                    Button {
+                                        showingPlayerSettingsSheet = true
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(playbackModeStatusLabel)
+                                            Image(systemName: "gearshape")
+                                        }
+                                        .font(.caption2.weight(.medium))
                                         .foregroundColor(OfflineTubeTheme.secondaryText)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.top, 6)
@@ -161,6 +178,17 @@ struct WatchView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(isFullscreen ? .hidden : .visible, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    showingPlayerSettingsSheet = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .foregroundColor(.white)
+                }
+                .accessibilityLabel("Настройки плеера")
+            }
+        }
         .fullScreenCover(isPresented: $isFullscreen, onDismiss: {
             OrientationManager.setOrientation(.portrait, rotateTo: .portrait)
         }) {
@@ -177,15 +205,26 @@ struct WatchView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $showingPlayerSettingsSheet) {
+            PlayerSettingsSheetView(showLibrarySection: false)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .onAppear {
             playerController.load(source: liveVideo.source, autoplay: true)
             if recommendations.isEmpty {
                 let nextRecs = folderManager.randomRecommendations(for: liveVideo, limit: 15)
                 recommendations = nextRecs
-                bindAutoAdvance(nextVideo: nextRecs.first)
+                bindEndPlaybackHandler(nextVideo: nextRecs.first)
             } else {
-                bindAutoAdvance(nextVideo: recommendations.first)
+                bindEndPlaybackHandler(nextVideo: recommendations.first)
             }
+        }
+        .onChange(of: settings.autoplayNext) { _ in
+            bindEndPlaybackHandler(nextVideo: recommendations.first)
+        }
+        .onChange(of: settings.loopVideo) { _ in
+            bindEndPlaybackHandler(nextVideo: recommendations.first)
         }
         .onDisappear {
             if !isFullscreen {
@@ -301,7 +340,7 @@ struct WatchView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Video Switching & Auto-Advance
+    // MARK: - Video Switching, Loop & Auto-Advance
 
     private func switchToVideo(_ video: VideoItem) {
         let resolved = folderManager.video(withID: video.id) ?? video
@@ -309,14 +348,20 @@ struct WatchView: View {
         isDescriptionExpanded = false
         let nextRecs = folderManager.randomRecommendations(for: resolved, limit: 15)
         recommendations = nextRecs
-        bindAutoAdvance(nextVideo: nextRecs.first)
+        bindEndPlaybackHandler(nextVideo: nextRecs.first)
         playerController.load(source: resolved.source, autoplay: true)
     }
 
-    private func bindAutoAdvance(nextVideo: VideoItem?) {
+    private func bindEndPlaybackHandler(nextVideo: VideoItem?) {
         playerController.onPlaybackEnded = {
-            guard let nextVideo else { return }
-            switchToVideo(nextVideo)
+            if settings.loopVideo {
+                playerController.seek(to: 0)
+                playerController.play()
+                return
+            }
+            if settings.autoplayNext, let nextVideo {
+                switchToVideo(nextVideo)
+            }
         }
     }
 }

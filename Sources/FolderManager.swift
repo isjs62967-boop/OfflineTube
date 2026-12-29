@@ -5,11 +5,23 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+private final class PhotoLibraryObserverProxy: NSObject, PHPhotoLibraryChangeObserver {
+    var onChange: (() -> Void)?
+
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onChange?()
+        }
+    }
+}
+
 @MainActor
 final class FolderManager: ObservableObject {
     @Published var videos: [VideoItem] = []
     @Published var selectedFolderURL: URL?
     @Published var importedGalleryRecords: [ImportedGalleryVideoRecord] = []
+    @Published var photoAuthorizationStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    @Published var isAutoGalleryEnabled: Bool = true
     @Published var isScanning: Bool = false
     @Published var statusMessage: String?
 
@@ -18,9 +30,18 @@ final class FolderManager: ObservableObject {
     private let supportedExtensions: Set<String> = ["mp4", "mov", "m4v"]
     private var activeSecurityScopedURL: URL?
     private var metadataHydrationTask: Task<Void, Never>?
+    private let photoObserver = PhotoLibraryObserverProxy()
+    private var isRegisteredPhotoObserver = false
+    private var hasPerformedInitialLaunchSync = false
+
+    var isPhotoAccessAuthorized: Bool {
+        photoAuthorizationStatus == .authorized || photoAuthorizationStatus == .limited
+    }
 
     var hasAnyContentSource: Bool {
-        selectedFolderURL != nil || !importedGalleryRecords.isEmpty
+        selectedFolderURL != nil ||
+        !importedGalleryRecords.isEmpty ||
+        (isAutoGalleryEnabled && isPhotoAccessAuthorized)
     }
 
     var channels: [ChannelSummary] {
@@ -41,20 +62,81 @@ final class FolderManager: ObservableObject {
     }
 
     init() {
+        let defaults = UserDefaults.standard
+        self.isAutoGalleryEnabled = defaults.object(forKey: "OfflineTube.Settings.autoLoadAllGalleryVideos") as? Bool ?? true
         loadSavedGalleryRecords()
-        restoreSavedFolder()
-        if selectedFolderURL == nil && !importedGalleryRecords.isEmpty {
-            Task {
-                await reloadAllSources(shuffleOnComplete: true)
+        restoreSavedFolder(triggerReload: false)
+
+        photoObserver.onChange = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAutoGalleryEnabled, self.isPhotoAccessAuthorized else { return }
+                await self.reloadAllSources(shuffleOnComplete: false)
             }
         }
+        registerPhotoObserverIfAuthorized()
     }
 
     deinit {
+        if isRegisteredPhotoObserver {
+            PHPhotoLibrary.shared().unregisterChangeObserver(photoObserver)
+        }
         activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
     }
 
-    // MARK: - Gallery Import (Photos / PHPickerViewController — No File Copying)
+    // MARK: - Automatic Full Gallery Sync (Zero-Copy)
+
+    func autoSyncGalleryOnLaunch(autoLoadEnabled: Bool) async {
+        isAutoGalleryEnabled = autoLoadEnabled
+        guard !hasPerformedInitialLaunchSync else { return }
+        hasPerformedInitialLaunchSync = true
+
+        photoAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+
+        if autoLoadEnabled && photoAuthorizationStatus == .notDetermined {
+            let newStatus = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            photoAuthorizationStatus = newStatus
+        }
+
+        registerPhotoObserverIfAuthorized()
+
+        if hasAnyContentSource {
+            await reloadAllSources(shuffleOnComplete: true)
+        }
+    }
+
+    func requestGalleryAccessAndLoadAll() async {
+        isAutoGalleryEnabled = true
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        photoAuthorizationStatus = status
+        registerPhotoObserverIfAuthorized()
+
+        if isPhotoAccessAuthorized {
+            statusMessage = nil
+            await reloadAllSources(shuffleOnComplete: videos.isEmpty)
+        } else {
+            statusMessage = "Доступ к Галерее запрещён. Включите его в Настройках iPhone → OfflineTube → Фото."
+        }
+    }
+
+    func setAutoGalleryEnabled(_ enabled: Bool) {
+        isAutoGalleryEnabled = enabled
+        Task {
+            if enabled && photoAuthorizationStatus == .notDetermined {
+                let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                photoAuthorizationStatus = status
+            }
+            registerPhotoObserverIfAuthorized()
+            await reloadAllSources(shuffleOnComplete: videos.isEmpty)
+        }
+    }
+
+    private func registerPhotoObserverIfAuthorized() {
+        guard isPhotoAccessAuthorized, !isRegisteredPhotoObserver else { return }
+        PHPhotoLibrary.shared().register(photoObserver)
+        isRegisteredPhotoObserver = true
+    }
+
+    // MARK: - Manual Gallery Import (Optional PHPickerViewController)
 
     func importFromPhotoLibrary(results: [PHPickerResult]) {
         guard !results.isEmpty else { return }
@@ -62,8 +144,11 @@ final class FolderManager: ObservableObject {
         Task {
             let authStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             if authStatus == .notDetermined {
-                _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                photoAuthorizationStatus = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            } else {
+                photoAuthorizationStatus = authStatus
             }
+            registerPhotoObserverIfAuthorized()
 
             let existingIDs = Set(importedGalleryRecords.map(\.localIdentifier))
             var newlyAdded: [ImportedGalleryVideoRecord] = []
@@ -88,7 +173,6 @@ final class FolderManager: ObservableObject {
                     continue
                 }
 
-                // Extract originalFilename via PHAssetResource.assetResources(for: asset).first?.originalFilename
                 var originalFilename: String?
                 if let asset = assetByID[localIdentifier] {
                     let resources = PHAssetResource.assetResources(for: asset)
@@ -105,7 +189,6 @@ final class FolderManager: ObservableObject {
                 }
 
                 let resolvedName = originalFilename ?? "video.mp4"
-                // Step 1/Step 2 synchronous ID extraction (Step 3 title search runs asynchronously in MetadataCacheManager)
                 let youtubeID = YouTubeIDParser.extractVideoID(from: resolvedName)
 
                 newlyAdded.append(ImportedGalleryVideoRecord(
@@ -122,7 +205,7 @@ final class FolderManager: ObservableObject {
                 statusMessage = nil
                 await reloadAllSources(shuffleOnComplete: false)
             } else if missingIdentifierCount > 0 {
-                statusMessage = "Разрешите доступ к Фото в Настройках, чтобы импортировать видео из Галереи."
+                statusMessage = "Разрешите доступ к Фото в Настройках, чтобы загружать видео из Галереи."
             }
         }
     }
@@ -170,7 +253,7 @@ final class FolderManager: ObservableObject {
         }
     }
 
-    func restoreSavedFolder() {
+    func restoreSavedFolder(triggerReload: Bool = true) {
         guard let bookmarkData = UserDefaults.standard.data(forKey: bookmarkKey) else {
             return
         }
@@ -201,8 +284,10 @@ final class FolderManager: ObservableObject {
             }
 
             selectedFolderURL = resolvedURL
-            Task {
-                await reloadAllSources(shuffleOnComplete: true)
+            if triggerReload {
+                Task {
+                    await reloadAllSources(shuffleOnComplete: true)
+                }
             }
         } catch {
             UserDefaults.standard.removeObject(forKey: bookmarkKey)
@@ -234,7 +319,7 @@ final class FolderManager: ObservableObject {
     }
 
     /// Returns up to 15 shuffled recommendations: prioritizes other videos by the same author,
-    /// followed by the remaining videos from Gallery / Folder (100% offline).
+    /// followed by the remaining videos from the full Gallery / Folder library (100% offline).
     func randomRecommendations(for currentVideo: VideoItem, limit: Int = 15) -> [VideoItem] {
         let others = videos.filter { $0.id != currentVideo.id }
         let sameAuthor = others.filter { $0.authorName == currentVideo.authorName }.shuffled()
@@ -245,6 +330,8 @@ final class FolderManager: ObservableObject {
     // MARK: - Combined Reload & 3-Step Metadata Hydration
 
     func refresh() async {
+        photoAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        registerPhotoObserverIfAuthorized()
         await reloadAllSources(shuffleOnComplete: false)
     }
 
@@ -255,8 +342,8 @@ final class FolderManager: ObservableObject {
 
         var combinedItems: [VideoItem] = []
 
-        // 1. Build items from imported Photo Library records (only localIdentifier stored)
-        let galleryItems = await buildGalleryVideoItems()
+        // 1. Automatically fetch ALL videos from iPhone Gallery (plus any manually picked records, deduplicated)
+        let galleryItems = await buildAllGalleryVideoItems()
         combinedItems.append(contentsOf: galleryItems)
 
         // 2. Build items from selected Files folder (if any)
@@ -279,27 +366,81 @@ final class FolderManager: ObservableObject {
         }
     }
 
-    private func buildGalleryVideoItems() async -> [VideoItem] {
-        guard !importedGalleryRecords.isEmpty else { return [] }
+    private struct ScannedPhotoAssetInfo {
+        let localIdentifier: String
+        let originalFilename: String
+        let duration: Double?
+    }
 
-        let ids = importedGalleryRecords.map(\.localIdentifier)
-        let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
-        var assetByID: [String: PHAsset] = [:]
-        fetchResult.enumerateObjects { asset, _, _ in
-            assetByID[asset.localIdentifier] = asset
-        }
+    private func buildAllGalleryVideoItems() async -> [VideoItem] {
+        photoAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+
+        let autoEnabled = isAutoGalleryEnabled && isPhotoAccessAuthorized
+        let manualRecords = importedGalleryRecords
+
+        guard autoEnabled || !manualRecords.isEmpty else { return [] }
+
+        // Scan PHAsset metadata off the main thread so large libraries (hundreds of videos) stay silky smooth
+        let scannedAssets: [ScannedPhotoAssetInfo] = await Task.detached(priority: .userInitiated) {
+            var collected: [ScannedPhotoAssetInfo] = []
+            var seenIDs = Set<String>()
+
+            if autoEnabled {
+                let options = PHFetchOptions()
+                options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                let allVideos = PHAsset.fetchAssets(with: .video, options: options)
+                collected.reserveCapacity(allVideos.count)
+
+                allVideos.enumerateObjects { asset, _, _ in
+                    let id = asset.localIdentifier
+                    guard !seenIDs.contains(id) else { return }
+                    seenIDs.insert(id)
+
+                    let resources = PHAssetResource.assetResources(for: asset)
+                    let filename = resources.first?.originalFilename
+                        ?? resources.first(where: { $0.type == .video || $0.type == .fullSizeVideo })?.originalFilename
+                        ?? "video_\(id.prefix(8)).mp4"
+
+                    collected.append(ScannedPhotoAssetInfo(
+                        localIdentifier: id,
+                        originalFilename: filename,
+                        duration: asset.duration > 0 ? asset.duration : nil
+                    ))
+                }
+            }
+
+            if !manualRecords.isEmpty {
+                let missingManualIDs = manualRecords.map(\.localIdentifier).filter { !seenIDs.contains($0) }
+                if !missingManualIDs.isEmpty {
+                    let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: missingManualIDs, options: nil)
+                    var durationByID: [String: Double] = [:]
+                    fetchResult.enumerateObjects { asset, _, _ in
+                        if asset.duration > 0 {
+                            durationByID[asset.localIdentifier] = asset.duration
+                        }
+                    }
+
+                    for record in manualRecords where !seenIDs.contains(record.localIdentifier) {
+                        seenIDs.insert(record.localIdentifier)
+                        collected.append(ScannedPhotoAssetInfo(
+                            localIdentifier: record.localIdentifier,
+                            originalFilename: record.originalFilename,
+                            duration: durationByID[record.localIdentifier]
+                        ))
+                    }
+                }
+            }
+
+            return collected
+        }.value
 
         var items: [VideoItem] = []
-        items.reserveCapacity(importedGalleryRecords.count)
+        items.reserveCapacity(scannedAssets.count)
 
-        for record in importedGalleryRecords {
-            let asset = assetByID[record.localIdentifier]
-            let duration = (asset?.duration ?? 0) > 0 ? asset?.duration : nil
-
-            let cachedMappedID = await MetadataCacheManager.shared.cachedVideoID(forLookupKey: record.originalFilename)
-            var resolvedYouTubeID = record.youtubeID
-                ?? cachedMappedID
-                ?? YouTubeIDParser.extractVideoID(from: record.originalFilename)
+        for info in scannedAssets {
+            let cachedMappedID = await MetadataCacheManager.shared.cachedVideoID(forLookupKey: info.originalFilename)
+            var resolvedYouTubeID = cachedMappedID
+                ?? YouTubeIDParser.extractVideoID(from: info.originalFilename)
 
             var title: String?
             var authorName: String?
@@ -309,7 +450,7 @@ final class FolderManager: ObservableObject {
             var thumbnailLocalPath: String?
 
             if let cached = await MetadataCacheManager.shared.cachedMetadata(
-                forFileName: record.originalFilename,
+                forFileName: info.originalFilename,
                 explicitYouTubeID: resolvedYouTubeID
             ) {
                 resolvedYouTubeID = cached.youtubeID
@@ -322,16 +463,16 @@ final class FolderManager: ObservableObject {
             }
 
             if thumbnailLocalPath == nil {
-                thumbnailLocalPath = await MetadataCacheManager.shared.localGeneratedThumbnailPath(forVideoKey: record.localIdentifier)
+                thumbnailLocalPath = await MetadataCacheManager.shared.localGeneratedThumbnailPath(forVideoKey: info.localIdentifier)
             }
 
-            let resolvedTitle = (title?.isEmpty == false ? title! : YouTubeIDParser.fallbackTitle(from: record.originalFilename))
+            let resolvedTitle = (title?.isEmpty == false ? title! : YouTubeIDParser.fallbackTitle(from: info.originalFilename))
             let resolvedAuthor = (authorName?.isEmpty == false ? authorName! : "Галерея iPhone")
 
             items.append(VideoItem(
-                id: "photo:\(record.localIdentifier)",
-                source: .photoLibrary(localIdentifier: record.localIdentifier),
-                fileName: record.originalFilename,
+                id: "photo:\(info.localIdentifier)",
+                source: .photoLibrary(localIdentifier: info.localIdentifier),
+                fileName: info.originalFilename,
                 youtubeID: resolvedYouTubeID,
                 title: resolvedTitle,
                 authorName: resolvedAuthor,
@@ -339,7 +480,7 @@ final class FolderManager: ObservableObject {
                 descriptionText: descriptionText,
                 comments: comments,
                 thumbnailLocalPath: thumbnailLocalPath,
-                durationSeconds: duration
+                durationSeconds: info.duration
             ))
         }
 
@@ -589,7 +730,7 @@ struct FolderPickerView: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - PHPickerViewController Wrapper (Multi-Select Video Import from Gallery)
+// MARK: - PHPickerViewController Wrapper (Optional Manual Video Import from Gallery)
 
 struct PhotoLibraryPickerView: UIViewControllerRepresentable {
     let onPicked: ([PHPickerResult]) -> Void
@@ -601,7 +742,7 @@ struct PhotoLibraryPickerView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .videos
-        config.selectionLimit = 0 // Unlimited multi-select
+        config.selectionLimit = 0
         config.preferredAssetRepresentationMode = .current
 
         let picker = PHPickerViewController(configuration: config)

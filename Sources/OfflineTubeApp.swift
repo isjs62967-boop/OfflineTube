@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 import UIKit
 
@@ -16,6 +17,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 struct OfflineTubeApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var folderManager = FolderManager()
+    @StateObject private var playerSettings = PlayerSettingsManager()
 
     init() {
         configureAppearance()
@@ -25,6 +27,7 @@ struct OfflineTubeApp: App {
         WindowGroup {
             RootTabView()
                 .environmentObject(folderManager)
+                .environmentObject(playerSettings)
                 .preferredColorScheme(.dark)
         }
     }
@@ -53,6 +56,10 @@ struct OfflineTubeApp: App {
 }
 
 private struct RootTabView: View {
+    @EnvironmentObject private var folderManager: FolderManager
+    @EnvironmentObject private var playerSettings: PlayerSettingsManager
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var selectedTab: Int = 0
 
     var body: some View {
@@ -71,5 +78,20 @@ private struct RootTabView: View {
         }
         .tint(.white)
         .background(OfflineTubeTheme.background.ignoresSafeArea())
+        .task {
+            await folderManager.autoSyncGalleryOnLaunch(
+                autoLoadEnabled: playerSettings.autoLoadAllGalleryVideos
+            )
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active && playerSettings.autoLoadAllGalleryVideos {
+                let currentAuth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                if currentAuth != folderManager.photoAuthorizationStatus {
+                    Task {
+                        await folderManager.refresh()
+                    }
+                }
+            }
+        }
     }
 }
