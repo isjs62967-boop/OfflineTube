@@ -296,8 +296,9 @@ final class FolderManager: ObservableObject {
             let asset = assetByID[record.localIdentifier]
             let duration = (asset?.duration ?? 0) > 0 ? asset?.duration : nil
 
+            let cachedMappedID = await MetadataCacheManager.shared.cachedVideoID(forLookupKey: record.originalFilename)
             var resolvedYouTubeID = record.youtubeID
-                ?? await MetadataCacheManager.shared.cachedVideoID(forLookupKey: record.originalFilename)
+                ?? cachedMappedID
                 ?? YouTubeIDParser.extractVideoID(from: record.originalFilename)
 
             var title: String?
@@ -357,7 +358,7 @@ final class FolderManager: ObservableObject {
                 includingPropertiesForKeys: [.isRegularFileKey, .isHiddenKey],
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) {
-                for case let fileURL as URL in enumerator {
+                while let fileURL = enumerator.nextObject() as? URL {
                     let ext = fileURL.pathExtension.lowercased()
                     if extensions.contains(ext) {
                         foundVideos.append(fileURL)
@@ -379,8 +380,9 @@ final class FolderManager: ObservableObject {
                 ?? scannedResult.jsonMap[stem.lowercased()]
                 ?? (parsedYouTubeID.flatMap { scannedResult.jsonMap[$0.lowercased()] })
 
+            let cachedMappedID = await MetadataCacheManager.shared.cachedVideoID(forLookupKey: fileName)
             var effectiveYouTubeID = jsonEntry?.resolvedVideoID
-                ?? await MetadataCacheManager.shared.cachedVideoID(forLookupKey: fileName)
+                ?? cachedMappedID
                 ?? parsedYouTubeID
 
             var title = jsonEntry?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
