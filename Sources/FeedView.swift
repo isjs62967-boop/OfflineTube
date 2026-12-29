@@ -6,6 +6,7 @@ struct FeedView: View {
 
     @State private var searchText: String = ""
     @State private var showingFolderPicker: Bool = false
+    @State private var showingPhotoPicker: Bool = false
     @State private var navigationPath = NavigationPath()
 
     private var filteredVideos: [VideoItem] {
@@ -23,8 +24,8 @@ struct FeedView: View {
                 OfflineTubeTheme.background
                     .ignoresSafeArea()
 
-                if folderManager.selectedFolderURL == nil {
-                    emptyFolderPickerState
+                if !folderManager.hasAnyContentSource {
+                    emptySourcesState
                 } else {
                     feedContent
                 }
@@ -43,7 +44,7 @@ struct FeedView: View {
                 }
 
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    if folderManager.selectedFolderURL != nil {
+                    if folderManager.hasAnyContentSource {
                         Button {
                             folderManager.shuffleFeed()
                         } label: {
@@ -53,6 +54,15 @@ struct FeedView: View {
                         }
                         .accessibilityLabel("Перемешать ленту")
                     }
+
+                    Button {
+                        showingPhotoPicker = true
+                    } label: {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                    .accessibilityLabel("Импортировать видео из Галереи")
 
                     Button {
                         showingFolderPicker = true
@@ -80,10 +90,16 @@ struct FeedView: View {
                     folderManager.selectFolder(url)
                 }
             }
+            .sheet(isPresented: $showingPhotoPicker) {
+                PhotoLibraryPickerView { results in
+                    showingPhotoPicker = false
+                    folderManager.importFromPhotoLibrary(results: results)
+                }
+            }
         }
     }
 
-    private var emptyFolderPickerState: some View {
+    private var emptySourcesState: some View {
         VStack(spacing: 20) {
             Image(systemName: "play.rectangle.on.rectangle.fill")
                 .font(.system(size: 64))
@@ -95,26 +111,43 @@ struct FeedView: View {
                     .foregroundColor(.white)
                     .multilineTextAlignment(.center)
 
-                Text("Выберите локальную папку с видеофайлами (.mp4, .mov, .m4v) для просмотра полностью офлайн.")
+                Text("Импортируйте видео прямо из Галереи iPhone или выберите локальную папку. Обложки, описания и комментарии подгрузятся по ID и сохранятся для 100% офлайн-просмотра.")
                     .font(.subheadline)
                     .foregroundColor(OfflineTubeTheme.secondaryText)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
+                    .padding(.horizontal, 24)
             }
 
-            Button {
-                showingFolderPicker = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "folder.fill")
-                    Text("Выбрать папку с видео")
-                        .fontWeight(.semibold)
+            VStack(spacing: 12) {
+                Button {
+                    showingPhotoPicker = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                        Text("Импортировать видео из Галереи")
+                            .fontWeight(.semibold)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: 300)
+                    .padding(.vertical, 14)
+                    .background(OfflineTubeTheme.accentRed)
+                    .clipShape(Capsule())
                 }
-                .foregroundColor(.white)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 14)
-                .background(OfflineTubeTheme.accentRed)
-                .clipShape(Capsule())
+
+                Button {
+                    showingFolderPicker = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.fill")
+                        Text("Выбрать папку с видео")
+                            .fontWeight(.semibold)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: 300)
+                    .padding(.vertical, 14)
+                    .background(OfflineTubeTheme.surface)
+                    .clipShape(Capsule())
+                }
             }
             .padding(.top, 6)
         }
@@ -160,7 +193,7 @@ struct FeedView: View {
             ScrollView {
                 LazyVStack(spacing: 20) {
                     if folderManager.isScanning && folderManager.videos.isEmpty {
-                        ProgressView("Сканирование папки...")
+                        ProgressView("Загрузка видео...")
                             .tint(.white)
                             .foregroundColor(OfflineTubeTheme.secondaryText)
                             .padding(.top, 60)
@@ -169,13 +202,15 @@ struct FeedView: View {
                             Image(systemName: searchText.isEmpty ? "film.stack" : "magnifyingglass")
                                 .font(.system(size: 40))
                                 .foregroundColor(OfflineTubeTheme.secondaryText)
-                            Text(searchText.isEmpty ? "В выбранной папке нет видеофайлов" : "Ничего не найдено")
+                            Text(searchText.isEmpty ? "Видео не найдены" : "Ничего не найдено")
                                 .font(.headline)
                                 .foregroundColor(.white)
                             if searchText.isEmpty {
-                                Text("Поддерживаются форматы .mp4, .mov и .m4v")
+                                Text("Импортируйте ролики из Галереи или выберите папку с .mp4, .mov, .m4v")
                                     .font(.subheadline)
                                     .foregroundColor(OfflineTubeTheme.secondaryText)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
                             }
                         }
                         .padding(.top, 64)

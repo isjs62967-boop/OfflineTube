@@ -10,23 +10,63 @@ enum OfflineTubeTheme {
     static let accentRed = Color(red: 1.0, green: 0.0, blue: 0.2)
 }
 
+// MARK: - Video Source
+
+enum VideoSource: Equatable, Hashable {
+    case localFile(URL)
+    case photoLibrary(localIdentifier: String)
+}
+
+// MARK: - Video Comment
+
+struct VideoComment: Identifiable, Codable, Hashable {
+    let id: String
+    let author: String
+    let text: String
+    let likeCount: String?
+    let publishedTime: String?
+}
+
+// MARK: - Imported Photo Library Reference (Persisted Offline)
+
+struct ImportedGalleryVideoRecord: Codable, Equatable, Hashable {
+    let localIdentifier: String
+    let originalFilename: String
+    let youtubeID: String?
+    let addedAt: Date
+}
+
 // MARK: - Video Item
 
 struct VideoItem: Identifiable, Hashable {
     let id: String
-    let fileURL: URL
+    let source: VideoSource
     let fileName: String
     let youtubeID: String?
     var title: String
     var authorName: String
     var authorURL: String?
+    var descriptionText: String?
+    var comments: [VideoComment]
     var thumbnailLocalPath: String?
     var durationSeconds: Double?
+
+    var youtubeWatchURL: String? {
+        guard let youtubeID, !youtubeID.isEmpty else { return nil }
+        return "https://www.youtube.com/watch?v=\(youtubeID)"
+    }
+
+    var isFromPhotoLibrary: Bool {
+        if case .photoLibrary = source { return true }
+        return false
+    }
 
     static func == (lhs: VideoItem, rhs: VideoItem) -> Bool {
         lhs.id == rhs.id &&
         lhs.title == rhs.title &&
         lhs.authorName == rhs.authorName &&
+        lhs.descriptionText == rhs.descriptionText &&
+        lhs.comments == rhs.comments &&
         lhs.thumbnailLocalPath == rhs.thumbnailLocalPath &&
         lhs.durationSeconds == rhs.durationSeconds
     }
@@ -49,10 +89,14 @@ struct ChannelSummary: Identifiable, Hashable {
 
 struct CachedVideoMetadata: Codable, Equatable {
     let youtubeID: String
+    let youtubeURL: String?
     let title: String
     let authorName: String
     let authorURL: String?
+    let descriptionText: String?
+    let comments: [VideoComment]?
     let thumbnailFileName: String?
+    let isHighResThumbnail: Bool?
     let updatedAt: Date
 }
 
@@ -70,6 +114,7 @@ struct LocalVideosJSONEntry: Codable {
     let uploader: String?
     let authorURL: String?
     let channelURL: String?
+    let descriptionText: String?
     let thumbnail: String?
 
     enum CodingKeys: String, CodingKey {
@@ -84,6 +129,7 @@ struct LocalVideosJSONEntry: Codable {
         case uploader
         case authorURL = "author_url"
         case channelURL = "channel_url"
+        case descriptionText = "description"
         case thumbnail
     }
 
@@ -137,7 +183,7 @@ enum YouTubeIDParser {
         let stem = (fileName as NSString).deletingPathExtension
         let cleaned = stem.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. Exact 11-character YouTube ID filename (e.g. dQw4w9WgXcQ.mp4)
+        // 1. Exact 11-character YouTube ID filename (e.g. bJrEwFlmaq0.mp4)
         if matchesExactID(cleaned) {
             return cleaned
         }
@@ -166,6 +212,10 @@ enum YouTubeIDParser {
         }
 
         return nil
+    }
+
+    static func youtubeWatchURL(for videoID: String) -> String {
+        "https://www.youtube.com/watch?v=\(videoID)"
     }
 
     private static func matchesExactID(_ value: String) -> Bool {

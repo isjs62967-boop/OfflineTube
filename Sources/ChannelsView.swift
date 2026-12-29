@@ -20,15 +20,15 @@ struct ChannelsView: View {
                 OfflineTubeTheme.background
                     .ignoresSafeArea()
 
-                if folderManager.selectedFolderURL == nil {
+                if !folderManager.hasAnyContentSource {
                     VStack(spacing: 12) {
                         Image(systemName: "person.2.slash")
                             .font(.system(size: 46))
                             .foregroundColor(OfflineTubeTheme.secondaryText)
-                        Text("Папка с видео не выбрана")
+                        Text("Видео ещё не добавлены")
                             .font(.headline)
                             .foregroundColor(.white)
-                        Text("Выберите папку на вкладке «Главная», чтобы увидеть список авторов.")
+                        Text("Импортируйте видео из Галереи или выберите папку на вкладке «Главная», чтобы увидеть список авторов.")
                             .font(.subheadline)
                             .foregroundColor(OfflineTubeTheme.secondaryText)
                             .multilineTextAlignment(.center)

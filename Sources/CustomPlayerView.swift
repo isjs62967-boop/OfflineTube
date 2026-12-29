@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import Photos
 import SwiftUI
 import UIKit
 
@@ -41,7 +42,8 @@ final class CustomPlayerController: ObservableObject {
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var endPlaybackObserver: NSObjectProtocol?
-    private var currentURL: URL?
+    private var currentSource: VideoSource?
+    private var activePhotoRequestID: PHImageRequestID = PHInvalidImageRequestID
 
     init() {
         self.player = AVPlayer()
@@ -52,6 +54,9 @@ final class CustomPlayerController: ObservableObject {
     }
 
     deinit {
+        if activePhotoRequestID != PHInvalidImageRequestID {
+            PHImageManager.default().cancelImageRequest(activePhotoRequestID)
+        }
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
         }
@@ -70,15 +75,20 @@ final class CustomPlayerController: ObservableObject {
         try? session.setActive(true)
     }
 
-    func load(url: URL, autoplay: Bool = true) {
-        if currentURL == url {
+    func load(source: VideoSource, autoplay: Bool = true) {
+        if currentSource == source {
             if autoplay && !isPlaying {
                 play()
             }
             return
         }
 
-        currentURL = url
+        if activePhotoRequestID != PHInvalidImageRequestID {
+            PHImageManager.default().cancelImageRequest(activePhotoRequestID)
+            activePhotoRequestID = PHInvalidImageRequestID
+        }
+
+        currentSource = source
         currentTime = 0
         duration = 0
 
@@ -87,7 +97,37 @@ final class CustomPlayerController: ObservableObject {
             endPlaybackObserver = nil
         }
 
-        let item = AVPlayerItem(url: url)
+        switch source {
+        case .localFile(let url):
+            let item = AVPlayerItem(url: url)
+            attach(playerItem: item, autoplay: autoplay)
+
+        case .photoLibrary(let localIdentifier):
+            let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+            guard let phAsset = fetchResult.firstObject else {
+                isBuffering = false
+                return
+            }
+            isBuffering = true
+            let options = PHVideoRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = true
+
+            let requestedSource = source
+            activePhotoRequestID = PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { [weak self] avAsset, _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentSource == requestedSource else { return }
+                    self.activePhotoRequestID = PHInvalidImageRequestID
+                    self.isBuffering = false
+                    guard let avAsset else { return }
+                    let item = AVPlayerItem(asset: avAsset)
+                    self.attach(playerItem: item, autoplay: autoplay)
+                }
+            }
+        }
+    }
+
+    private func attach(playerItem item: AVPlayerItem, autoplay: Bool) {
         player.replaceCurrentItem(with: item)
         player.defaultRate = 1.0
 
