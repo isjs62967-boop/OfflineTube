@@ -415,12 +415,12 @@ actor MetadataCacheManager {
             }
 
             for value in dict.values {
-                collectVideoRenderers(from: value, into: &results, seenIDs: &seen, limit: limit)
+                collectVideoRenderers(from: value, into: &results, seenIDs: &seenIDs, limit: limit)
                 if results.count >= limit { return }
             }
         } else if let array = node as? [Any] {
             for element in array {
-                collectVideoRenderers(from: element, into: &results, seenIDs: &seen, limit: limit)
+                collectVideoRenderers(from: element, into: &results, seenIDs: &seenIDs, limit: limit)
                 if results.count >= limit { return }
             }
         }
