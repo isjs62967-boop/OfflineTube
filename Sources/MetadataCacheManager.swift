@@ -13,7 +13,9 @@ actor MetadataCacheManager {
     private let metadataFileURL: URL
 
     private var cache: [String: CachedVideoMetadata] = [:]
-    private var inFlightIDs: Set<String> = []
+    private var videoIDByLookupKey: [String: String] = [:]
+    private var inFlightKeys: Set<String> = []
+
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.offlinetube.network.monitor")
     private var isNetworkAvailable: Bool = false
@@ -31,9 +33,13 @@ actor MetadataCacheManager {
         try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: thumbnailsDirectory, withIntermediateDirectories: true)
 
-        if let data = try? Data(contentsOf: metadataFileURL),
-           let decoded = try? JSONDecoder().decode([String: CachedVideoMetadata].self, from: data) {
-            cache = decoded
+        if let data = try? Data(contentsOf: metadataFileURL) {
+            if let store = try? JSONDecoder().decode(PersistedMetadataStore.self, from: data) {
+                cache = store.videosByID
+                videoIDByLookupKey = store.videoIDByLookupKey
+            } else if let legacy = try? JSONDecoder().decode([String: CachedVideoMetadata].self, from: data) {
+                cache = legacy
+            }
         }
 
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -53,10 +59,31 @@ actor MetadataCacheManager {
         isNetworkAvailable
     }
 
-    // MARK: - Cache Lookup
+    // MARK: - Offline Cache Lookups
 
     func cachedMetadata(for youtubeID: String) -> CachedVideoMetadata? {
         cache[youtubeID]
+    }
+
+    func cachedVideoID(forLookupKey key: String) -> String? {
+        videoIDByLookupKey[normalizedLookupKey(key)]
+    }
+
+    func cachedMetadata(forFileName fileName: String, explicitYouTubeID: String? = nil) -> CachedVideoMetadata? {
+        if let id = explicitYouTubeID, let meta = cache[id] {
+            return meta
+        }
+        if let mappedID = videoIDByLookupKey[normalizedLookupKey(fileName)], let meta = cache[mappedID] {
+            return meta
+        }
+        let stem = YouTubeIDParser.stripVideoExtension(from: fileName)
+        if let mappedID = videoIDByLookupKey[normalizedLookupKey(stem)], let meta = cache[mappedID] {
+            return meta
+        }
+        if let directOrBareID = YouTubeIDParser.extractVideoID(from: fileName), let meta = cache[directOrBareID] {
+            return meta
+        }
+        return nil
     }
 
     func thumbnailPath(forFileName fileName: String?) -> String? {
@@ -71,9 +98,196 @@ actor MetadataCacheManager {
         return fileManager.fileExists(atPath: url.path) ? url.path : nil
     }
 
+    // MARK: - 3-Step Smart YouTube Resolution (1. URL -> 2. Bare ID -> 3. Title Search)
+
+    func resolveAndCacheMetadata(
+        forFileName fileName: String,
+        explicitYouTubeID: String? = nil,
+        forceRefresh: Bool = false
+    ) async -> CachedVideoMetadata? {
+        let lookupKey = normalizedLookupKey(fileName)
+
+        // Check previously cached lookup mapping first (100% instant offline support)
+        if !forceRefresh, let cached = cachedMetadata(forFileName: fileName, explicitYouTubeID: explicitYouTubeID) {
+            let hasThumb = thumbnailPath(forFileName: cached.thumbnailFileName) != nil
+            let hasDescription = cached.descriptionText != nil
+            let hasCommentsChecked = cached.comments != nil
+            if hasThumb && hasDescription && hasCommentsChecked {
+                return cached
+            }
+        }
+
+        // Offline guard: return whatever is already in cache without hitting the network
+        guard isNetworkAvailable else {
+            return cachedMetadata(forFileName: fileName, explicitYouTubeID: explicitYouTubeID)
+        }
+
+        guard !inFlightKeys.contains(lookupKey) else {
+            return cachedMetadata(forFileName: fileName, explicitYouTubeID: explicitYouTubeID)
+        }
+        inFlightKeys.insert(lookupKey)
+        defer { inFlightKeys.remove(lookupKey) }
+
+        // If we already mapped this fileName -> videoID earlier, refresh directly using that ID
+        if let explicitID = explicitYouTubeID, !explicitID.isEmpty {
+            let meta = await fetchAndCacheYouTubeMetadata(youtubeID: explicitID, forceRefresh: forceRefresh)
+            if let meta {
+                rememberLookupMapping(fileName: fileName, videoID: meta.youtubeID)
+            }
+            return meta
+        }
+
+        if let previouslyMappedID = videoIDByLookupKey[lookupKey] {
+            return await fetchAndCacheYouTubeMetadata(youtubeID: previouslyMappedID, forceRefresh: forceRefresh)
+        }
+
+        // Run strict 3-step priority classifier
+        let candidate = YouTubeIDParser.classify(fileName: fileName)
+        switch candidate {
+        case .directURL(let videoID):
+            // STEP 1: Direct YouTube URL extracted
+            if let meta = await fetchAndCacheYouTubeMetadata(youtubeID: videoID, forceRefresh: forceRefresh) {
+                rememberLookupMapping(fileName: fileName, videoID: meta.youtubeID)
+                return meta
+            }
+            return cache[videoID]
+
+        case .bareOrEmbeddedID(let videoID, let fallbackSearchTitle):
+            // STEP 2: Bare/embedded 11-char ID; if YouTube says not found, gracefully fall back to Step 3!
+            if let meta = await fetchAndCacheYouTubeMetadata(
+                youtubeID: videoID,
+                forceRefresh: forceRefresh,
+                requireValidRemoteVideo: true
+            ) {
+                rememberLookupMapping(fileName: fileName, videoID: meta.youtubeID)
+                return meta
+            }
+            if let searchedID = await searchYouTubeFirstVideoID(query: fallbackSearchTitle) {
+                if let meta = await fetchAndCacheYouTubeMetadata(youtubeID: searchedID, forceRefresh: forceRefresh) {
+                    rememberLookupMapping(fileName: fileName, videoID: meta.youtubeID)
+                    return meta
+                }
+            }
+            return nil
+
+        case .titleSearch(let query):
+            // STEP 3: Search YouTube by cleaned title (underscores replaced with spaces)
+            guard let searchedID = await searchYouTubeFirstVideoID(query: query) else {
+                return nil
+            }
+            if let meta = await fetchAndCacheYouTubeMetadata(youtubeID: searchedID, forceRefresh: forceRefresh) {
+                rememberLookupMapping(fileName: fileName, videoID: meta.youtubeID)
+                return meta
+            }
+            return cache[searchedID]
+        }
+    }
+
+    // MARK: - Step 3: YouTube Search by Title (HTML results + Innertube Search API fallback)
+
+    private func searchYouTubeFirstVideoID(query: String) async -> String? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isNetworkAvailable else { return nil }
+
+        // 3A. Try standard YouTube search results page: https://www.youtube.com/results?search_query=<URL_ENCODED_TITLE>
+        if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let searchURL = URL(string: "https://www.youtube.com/results?search_query=\(encoded)") {
+            var request = URLRequest(url: searchURL)
+            request.timeoutInterval = 12
+            request.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+            request.setValue("CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAI", forHTTPHeaderField: "Cookie")
+
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let httpResponse = response as? HTTPURLResponse,
+               (200...299).contains(httpResponse.statusCode),
+               let html = String(data: data, encoding: .utf8) {
+                // First try structured ytInitialData -> videoRenderer.videoId
+                if let initialDataJSON = extractJSONObject(from: html, markers: [
+                    "var ytInitialData = ",
+                    "window[\"ytInitialData\"] = ",
+                    "ytInitialData = "
+                ]),
+                   let json = try? JSONSerialization.jsonObject(with: initialDataJSON),
+                   let foundID = findFirstVideoRendererID(in: json) {
+                    return foundID
+                }
+
+                // Regex fallback on HTML for "videoRenderer":{"videoId":"<11 chars>"
+                if let regexID = extractFirstRegexMatch(
+                    in: html,
+                    pattern: #""videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})""#
+                ) {
+                    return regexID
+                }
+            }
+        }
+
+        // 3B. Fallback: YouTube Innertube Search API (youtubei/v1/search)
+        if let apiURL = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false") {
+            let payload: [String: Any] = [
+                "context": [
+                    "client": [
+                        "clientName": "WEB",
+                        "clientVersion": "2.20250101.00.00",
+                        "hl": "ru",
+                        "gl": "RU"
+                    ]
+                ],
+                "query": trimmed
+            ]
+
+            if let bodyData = try? JSONSerialization.data(withJSONObject: payload) {
+                var request = URLRequest(url: apiURL)
+                request.httpMethod = "POST"
+                request.timeoutInterval = 12
+                request.httpBody = bodyData
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+                request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+
+                if let (data, response) = try? await URLSession.shared.data(for: request),
+                   let httpResponse = response as? HTTPURLResponse,
+                   (200...299).contains(httpResponse.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: data),
+                   let foundID = findFirstVideoRendererID(in: json) {
+                    return foundID
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private func findFirstVideoRendererID(in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let renderer = dict["videoRenderer"] as? [String: Any],
+               let videoID = renderer["videoId"] as? String,
+               videoID.count == 11 {
+                return videoID
+            }
+            for value in dict.values {
+                if let found = findFirstVideoRendererID(in: value) {
+                    return found
+                }
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if let found = findFirstVideoRendererID(in: element) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
     // MARK: - Online YouTube Metadata, High-Res Thumbnail, Description & Top Comments
 
-    func fetchAndCacheYouTubeMetadata(youtubeID: String, forceRefresh: Bool = false) async -> CachedVideoMetadata? {
+    func fetchAndCacheYouTubeMetadata(
+        youtubeID: String,
+        forceRefresh: Bool = false,
+        requireValidRemoteVideo: Bool = false
+    ) async -> CachedVideoMetadata? {
         if !forceRefresh, let existing = cache[youtubeID] {
             let hasThumb = thumbnailPath(forFileName: existing.thumbnailFileName) != nil
             let hasDescription = existing.descriptionText != nil
@@ -83,16 +297,9 @@ actor MetadataCacheManager {
             }
         }
 
-        // Strict offline guard: never attempt network requests when offline
         guard isNetworkAvailable else {
             return cache[youtubeID]
         }
-
-        guard !inFlightIDs.contains(youtubeID) else {
-            return cache[youtubeID]
-        }
-        inFlightIDs.insert(youtubeID)
-        defer { inFlightIDs.remove(youtubeID) }
 
         let watchURLString = YouTubeIDParser.youtubeWatchURL(for: youtubeID)
         var title = cache[youtubeID]?.title ?? youtubeID
@@ -102,11 +309,18 @@ actor MetadataCacheManager {
         var comments = cache[youtubeID]?.comments ?? []
         var thumbnailFileName = cache[youtubeID]?.thumbnailFileName
         var isHighRes = cache[youtubeID]?.isHighResThumbnail ?? false
+        var verifiedRemoteVideo = (cache[youtubeID] != nil)
 
         // 1. Parse YouTube watch page (ytInitialPlayerResponse + ytInitialData + Innertube comments)
         if let watchInfo = await fetchWatchPageMetadataAndComments(youtubeID: youtubeID, watchURLString: watchURLString) {
-            if let t = watchInfo.title, !t.isEmpty { title = t }
-            if let a = watchInfo.authorName, !a.isEmpty { authorName = a }
+            if let t = watchInfo.title, !t.isEmpty {
+                title = t
+                verifiedRemoteVideo = true
+            }
+            if let a = watchInfo.authorName, !a.isEmpty {
+                authorName = a
+                verifiedRemoteVideo = true
+            }
             if let u = watchInfo.authorURL, !u.isEmpty { authorURL = u }
             if let d = watchInfo.descriptionText { descriptionText = d }
             if !watchInfo.comments.isEmpty || cache[youtubeID]?.comments == nil {
@@ -114,8 +328,8 @@ actor MetadataCacheManager {
             }
         }
 
-        // 2. Fallback / supplement via YouTube oEmbed JSON if title or author still generic
-        if title == youtubeID || authorName == "YouTube" || authorURL == nil {
+        // 2. Fallback / supplement via YouTube oEmbed JSON
+        if title == youtubeID || authorName == "YouTube" || authorURL == nil || !verifiedRemoteVideo {
             if let oembedURL = URL(string: "https://www.youtube.com/oembed?url=\(watchURLString)&format=json") {
                 var request = URLRequest(url: oembedURL)
                 request.timeoutInterval = 10
@@ -125,6 +339,7 @@ actor MetadataCacheManager {
                    let httpResponse = response as? HTTPURLResponse,
                    (200...299).contains(httpResponse.statusCode),
                    let decoded = try? JSONDecoder().decode(YouTubeOEmbedResponse.self, from: data) {
+                    verifiedRemoteVideo = true
                     if let fetchedTitle = decoded.title?.trimmingCharacters(in: .whitespacesAndNewlines), !fetchedTitle.isEmpty {
                         title = fetchedTitle
                     }
@@ -138,7 +353,11 @@ actor MetadataCacheManager {
             }
         }
 
-        // 3. Download high-res thumbnail (maxresdefault.jpg -> fallback hqdefault.jpg)
+        if requireValidRemoteVideo && !verifiedRemoteVideo {
+            return nil
+        }
+
+        // 3. Download high-res thumbnail (maxresdefault.jpg -> sddefault.jpg -> hqdefault.jpg)
         let expectedThumbFile = "\(youtubeID).jpg"
         let thumbDestination = thumbnailsDirectory.appendingPathComponent(expectedThumbFile)
 
@@ -213,7 +432,6 @@ actor MetadataCacheManager {
 
         var result = WatchPageResult()
 
-        // Extract ytInitialPlayerResponse for title, author, channelId, description
         if let playerJSON = extractJSONObject(from: html, markers: [
             "var ytInitialPlayerResponse = ",
             "window[\"ytInitialPlayerResponse\"] = ",
@@ -235,7 +453,6 @@ actor MetadataCacheManager {
             }
         }
 
-        // Extract API key, client version, and comments continuation token from ytInitialData
         let apiKey = extractFirstRegexMatch(in: html, pattern: #""INNERTUBE_API_KEY"\s*:\s*"([^"]+)""#)
         let clientVersion = extractFirstRegexMatch(in: html, pattern: #""INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)""#)
             ?? "2.20250101.00.00"
@@ -308,7 +525,6 @@ actor MetadataCacheManager {
 
     private func findCommentsContinuationToken(in node: Any) -> String? {
         if let dict = node as? [String: Any] {
-            // Pattern A: engagementPanelSectionListRenderer with comment-item-section
             if let section = dict["itemSectionRenderer"] as? [String: Any],
                let sectionID = section["sectionIdentifier"] as? String,
                sectionID.localizedCaseInsensitiveContains("comment") {
@@ -317,7 +533,6 @@ actor MetadataCacheManager {
                 }
             }
 
-            // Pattern B: targetId == "engagement-panel-comments-section"
             if let targetID = dict["targetId"] as? String,
                targetID.localizedCaseInsensitiveContains("comment") {
                 if let token = findFirstContinuationToken(in: dict) {
@@ -370,7 +585,6 @@ actor MetadataCacheManager {
         guard results.count < limit else { return }
 
         if let dict = node as? [String: Any] {
-            // Modern YouTube Innertube format: commentEntityPayload
             if let payload = dict["commentEntityPayload"] as? [String: Any] {
                 let properties = payload["properties"] as? [String: Any]
                 let authorObj = payload["author"] as? [String: Any]
@@ -397,7 +611,6 @@ actor MetadataCacheManager {
                 }
             }
 
-            // Legacy YouTube Innertube format: commentRenderer
             if let renderer = dict["commentRenderer"] as? [String: Any] {
                 let commentID = (renderer["commentId"] as? String) ?? UUID().uuidString
                 let author = extractYouTubeText(from: renderer["authorText"]) ?? "Пользователь"
@@ -586,10 +799,27 @@ actor MetadataCacheManager {
 
     // MARK: - Persistence
 
+    private func rememberLookupMapping(fileName: String, videoID: String) {
+        videoIDByLookupKey[normalizedLookupKey(fileName)] = videoID
+        let stem = YouTubeIDParser.stripVideoExtension(from: fileName)
+        if !stem.isEmpty {
+            videoIDByLookupKey[normalizedLookupKey(stem)] = videoID
+        }
+        persistCache()
+    }
+
+    private func normalizedLookupKey(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     private func persistCache() {
+        let store = PersistedMetadataStore(
+            videosByID: cache,
+            videoIDByLookupKey: videoIDByLookupKey
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(cache) {
+        if let data = try? encoder.encode(store) {
             try? data.write(to: metadataFileURL, options: .atomic)
         }
     }

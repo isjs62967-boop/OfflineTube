@@ -54,7 +54,7 @@ final class FolderManager: ObservableObject {
         activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
     }
 
-    // MARK: - Gallery Import (Photos / PHPickerViewController)
+    // MARK: - Gallery Import (Photos / PHPickerViewController — No File Copying)
 
     func importFromPhotoLibrary(results: [PHPickerResult]) {
         guard !results.isEmpty else { return }
@@ -92,19 +92,20 @@ final class FolderManager: ObservableObject {
                 var originalFilename: String?
                 if let asset = assetByID[localIdentifier] {
                     let resources = PHAssetResource.assetResources(for: asset)
-                    originalFilename = resources.first(where: { $0.type == .video || $0.type == .fullSizeVideo })?.originalFilename
-                        ?? resources.first?.originalFilename
+                    originalFilename = resources.first?.originalFilename
+                        ?? resources.first(where: { $0.type == .video || $0.type == .fullSizeVideo })?.originalFilename
                 }
 
                 if originalFilename == nil || originalFilename?.isEmpty == true {
                     if let suggested = result.itemProvider.suggestedName, !suggested.isEmpty {
-                        originalFilename = suggested.hasSuffix(".mp4") ? suggested : "\(suggested).mp4"
+                        originalFilename = suggested
                     } else {
                         originalFilename = "video_\(localIdentifier.prefix(8)).mp4"
                     }
                 }
 
                 let resolvedName = originalFilename ?? "video.mp4"
+                // Step 1/Step 2 synchronous ID extraction (Step 3 title search runs asynchronously in MetadataCacheManager)
                 let youtubeID = YouTubeIDParser.extractVideoID(from: resolvedName)
 
                 newlyAdded.append(ImportedGalleryVideoRecord(
@@ -216,7 +217,7 @@ final class FolderManager: ObservableObject {
         }
     }
 
-    // MARK: - Feed Actions
+    // MARK: - Feed Actions & Prioritized Offline Recommendations
 
     func shuffleFeed() {
         withAnimation(.easeInOut(duration: 0.25)) {
@@ -232,11 +233,16 @@ final class FolderManager: ObservableObject {
         videos.first(where: { $0.id == id })
     }
 
-    func randomRecommendations(excluding videoID: String, limit: Int = 15) -> [VideoItem] {
-        Array(videos.filter { $0.id != videoID }.shuffled().prefix(limit))
+    /// Returns up to 15 shuffled recommendations: prioritizes other videos by the same author,
+    /// followed by the remaining videos from Gallery / Folder (100% offline).
+    func randomRecommendations(for currentVideo: VideoItem, limit: Int = 15) -> [VideoItem] {
+        let others = videos.filter { $0.id != currentVideo.id }
+        let sameAuthor = others.filter { $0.authorName == currentVideo.authorName }.shuffled()
+        let otherAuthors = others.filter { $0.authorName != currentVideo.authorName }.shuffled()
+        return Array((sameAuthor + otherAuthors).prefix(limit))
     }
 
-    // MARK: - Combined Reload & Metadata Hydration
+    // MARK: - Combined Reload & 3-Step Metadata Hydration
 
     func refresh() async {
         await reloadAllSources(shuffleOnComplete: false)
@@ -249,7 +255,7 @@ final class FolderManager: ObservableObject {
 
         var combinedItems: [VideoItem] = []
 
-        // 1. Build items from imported Photo Library records
+        // 1. Build items from imported Photo Library records (only localIdentifier stored)
         let galleryItems = await buildGalleryVideoItems()
         combinedItems.append(contentsOf: galleryItems)
 
@@ -278,18 +284,22 @@ final class FolderManager: ObservableObject {
 
         let ids = importedGalleryRecords.map(\.localIdentifier)
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
-        var durationByID: [String: Double] = [:]
+        var assetByID: [String: PHAsset] = [:]
         fetchResult.enumerateObjects { asset, _, _ in
-            if asset.duration > 0 {
-                durationByID[asset.localIdentifier] = asset.duration
-            }
+            assetByID[asset.localIdentifier] = asset
         }
 
         var items: [VideoItem] = []
         items.reserveCapacity(importedGalleryRecords.count)
 
         for record in importedGalleryRecords {
-            let effectiveYouTubeID = record.youtubeID ?? YouTubeIDParser.extractVideoID(from: record.originalFilename)
+            let asset = assetByID[record.localIdentifier]
+            let duration = (asset?.duration ?? 0) > 0 ? asset?.duration : nil
+
+            var resolvedYouTubeID = record.youtubeID
+                ?? await MetadataCacheManager.shared.cachedVideoID(forLookupKey: record.originalFilename)
+                ?? YouTubeIDParser.extractVideoID(from: record.originalFilename)
+
             var title: String?
             var authorName: String?
             var authorURL: String?
@@ -297,8 +307,11 @@ final class FolderManager: ObservableObject {
             var comments: [VideoComment] = []
             var thumbnailLocalPath: String?
 
-            if let ytID = effectiveYouTubeID,
-               let cached = await MetadataCacheManager.shared.cachedMetadata(for: ytID) {
+            if let cached = await MetadataCacheManager.shared.cachedMetadata(
+                forFileName: record.originalFilename,
+                explicitYouTubeID: resolvedYouTubeID
+            ) {
+                resolvedYouTubeID = cached.youtubeID
                 title = cached.title
                 authorName = cached.authorName
                 authorURL = cached.authorURL
@@ -318,14 +331,14 @@ final class FolderManager: ObservableObject {
                 id: "photo:\(record.localIdentifier)",
                 source: .photoLibrary(localIdentifier: record.localIdentifier),
                 fileName: record.originalFilename,
-                youtubeID: effectiveYouTubeID,
+                youtubeID: resolvedYouTubeID,
                 title: resolvedTitle,
                 authorName: resolvedAuthor,
                 authorURL: authorURL,
                 descriptionText: descriptionText,
                 comments: comments,
                 thumbnailLocalPath: thumbnailLocalPath,
-                durationSeconds: durationByID[record.localIdentifier]
+                durationSeconds: duration
             ))
         }
 
@@ -359,14 +372,16 @@ final class FolderManager: ObservableObject {
 
         for fileURL in scannedResult.urls {
             let fileName = fileURL.lastPathComponent
-            let stem = (fileName as NSString).deletingPathExtension
+            let stem = YouTubeIDParser.stripVideoExtension(from: fileName)
             let parsedYouTubeID = YouTubeIDParser.extractVideoID(from: fileName)
 
             let jsonEntry = scannedResult.jsonMap[fileName.lowercased()]
                 ?? scannedResult.jsonMap[stem.lowercased()]
                 ?? (parsedYouTubeID.flatMap { scannedResult.jsonMap[$0.lowercased()] })
 
-            let effectiveYouTubeID = jsonEntry?.resolvedVideoID ?? parsedYouTubeID
+            var effectiveYouTubeID = jsonEntry?.resolvedVideoID
+                ?? await MetadataCacheManager.shared.cachedVideoID(forLookupKey: fileName)
+                ?? parsedYouTubeID
 
             var title = jsonEntry?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
             if title?.isEmpty ?? true { title = nil }
@@ -383,9 +398,12 @@ final class FolderManager: ObservableObject {
                 }
             }
 
-            if let ytID = effectiveYouTubeID,
-               let cached = await MetadataCacheManager.shared.cachedMetadata(for: ytID) {
-                if title == nil || title == ytID { title = cached.title }
+            if let cached = await MetadataCacheManager.shared.cachedMetadata(
+                forFileName: fileName,
+                explicitYouTubeID: effectiveYouTubeID
+            ) {
+                effectiveYouTubeID = cached.youtubeID
+                if title == nil || title == effectiveYouTubeID { title = cached.title }
                 if authorName == nil { authorName = cached.authorName }
                 if authorURL == nil { authorURL = cached.authorURL }
                 if descriptionText == nil { descriptionText = cached.descriptionText }
@@ -425,6 +443,7 @@ final class FolderManager: ObservableObject {
         for item in items {
             if Task.isCancelled { return }
 
+            var updatedYouTubeID = item.youtubeID
             var updatedTitle = item.title
             var updatedAuthor = item.authorName
             var updatedAuthorURL = item.authorURL
@@ -433,21 +452,23 @@ final class FolderManager: ObservableObject {
             var updatedThumbPath = item.thumbnailLocalPath
             var updatedDuration = item.durationSeconds
 
-            // 1. Fetch YouTube title, author, description, top comments & high-res thumbnail when online
-            if let ytID = item.youtubeID {
-                if let cached = await MetadataCacheManager.shared.fetchAndCacheYouTubeMetadata(youtubeID: ytID) {
-                    if !cached.title.isEmpty { updatedTitle = cached.title }
-                    if !cached.authorName.isEmpty { updatedAuthor = cached.authorName }
-                    if let url = cached.authorURL { updatedAuthorURL = url }
-                    if let desc = cached.descriptionText { updatedDescription = desc }
-                    if let fetchedComments = cached.comments { updatedComments = fetchedComments }
-                    if let thumbPath = await MetadataCacheManager.shared.thumbnailPath(forFileName: cached.thumbnailFileName) {
-                        updatedThumbPath = thumbPath
-                    }
+            // 1. Run 3-step YouTube resolution (Step 1: URL -> Step 2: Bare ID -> Step 3: Title Search)
+            if let cached = await MetadataCacheManager.shared.resolveAndCacheMetadata(
+                forFileName: item.fileName,
+                explicitYouTubeID: item.youtubeID
+            ) {
+                updatedYouTubeID = cached.youtubeID
+                if !cached.title.isEmpty { updatedTitle = cached.title }
+                if !cached.authorName.isEmpty { updatedAuthor = cached.authorName }
+                if let url = cached.authorURL { updatedAuthorURL = url }
+                if let desc = cached.descriptionText { updatedDescription = desc }
+                if let fetchedComments = cached.comments { updatedComments = fetchedComments }
+                if let thumbPath = await MetadataCacheManager.shared.thumbnailPath(forFileName: cached.thumbnailFileName) {
+                    updatedThumbPath = thumbPath
                 }
             }
 
-            // 2. Compute duration / fallback thumbnail locally (for both Files and Photo Library)
+            // 2. Compute duration / fallback frame thumbnail locally if needed
             if updatedThumbPath == nil || updatedDuration == nil {
                 switch item.source {
                 case .localFile(let fileURL):
@@ -473,6 +494,7 @@ final class FolderManager: ObservableObject {
             if let index = videos.firstIndex(where: { $0.id == item.id }) {
                 var current = videos[index]
                 let changed =
+                    current.youtubeID != updatedYouTubeID ||
                     current.title != updatedTitle ||
                     current.authorName != updatedAuthor ||
                     current.authorURL != updatedAuthorURL ||
@@ -482,6 +504,7 @@ final class FolderManager: ObservableObject {
                     current.durationSeconds != updatedDuration
 
                 if changed {
+                    current.youtubeID = updatedYouTubeID
                     current.title = updatedTitle
                     current.authorName = updatedAuthor
                     current.authorURL = updatedAuthorURL
@@ -509,7 +532,7 @@ final class FolderManager: ObservableObject {
             for entry in array {
                 if let fileKey = entry.resolvedFileKey {
                     map[fileKey.lowercased()] = entry
-                    let stem = (fileKey as NSString).deletingPathExtension
+                    let stem = YouTubeIDParser.stripVideoExtension(from: fileKey)
                     if !stem.isEmpty { map[stem.lowercased()] = entry }
                 }
                 if let idKey = entry.resolvedVideoID {
@@ -522,7 +545,7 @@ final class FolderManager: ObservableObject {
         if let dict = try? JSONDecoder().decode([String: LocalVideosJSONEntry].self, from: data) {
             for (key, entry) in dict {
                 map[key.lowercased()] = entry
-                let stem = (key as NSString).deletingPathExtension
+                let stem = YouTubeIDParser.stripVideoExtension(from: key)
                 if !stem.isEmpty { map[stem.lowercased()] = entry }
             }
             return map

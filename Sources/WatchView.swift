@@ -51,7 +51,7 @@ struct WatchView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        // Video Title & Source Meta
+                        // 1. Video Title & Source Meta
                         VStack(alignment: .leading, spacing: 6) {
                             Text(liveVideo.title)
                                 .font(.headline.weight(.bold))
@@ -79,7 +79,7 @@ struct WatchView: View {
                         .padding(.horizontal, 14)
                         .padding(.top, 14)
 
-                        // Author Pill (opens AuthorDetailView)
+                        // 2. Channel / Author Bar (opens AuthorDetailView)
                         Button {
                             playerController.pause()
                             onSelectAuthor(liveVideo.authorName)
@@ -111,35 +111,42 @@ struct WatchView: View {
                         .buttonStyle(.plain)
                         .padding(.horizontal, 14)
 
-                        // Description Card (YouTube-style expandable, 100% offline cached)
-                        if !trimmedDescription.isEmpty || liveVideo.youtubeWatchURL != nil {
-                            descriptionCard
-                                .padding(.horizontal, 14)
-                        }
+                        // 3. Expandable Description Card (100% offline cached)
+                        descriptionCard
+                            .padding(.horizontal, 14)
 
-                        // Comments Preview Card (YouTube-style, 100% offline cached)
+                        // 4. Comments Block (100% offline cached)
                         commentsCard
                             .padding(.horizontal, 14)
 
-                        // Recommendations Section (15 shuffled videos)
+                        // 5. 15 Shuffled Recommendations (same author prioritized + remaining Gallery videos)
                         if !recommendations.isEmpty {
                             VStack(alignment: .leading, spacing: 14) {
-                                Text("Рекомендации")
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.top, 6)
+                                HStack {
+                                    Text("Рекомендации")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundColor(.white)
+
+                                    Spacer()
+
+                                    Text("Автопереключение вкл.")
+                                        .font(.caption2)
+                                        .foregroundColor(OfflineTubeTheme.secondaryText)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.top, 6)
 
                                 LazyVStack(spacing: 18) {
                                     ForEach(recommendations) { recommended in
+                                        let freshRecommended = folderManager.video(withID: recommended.id) ?? recommended
                                         VideoCardView(
-                                            video: recommended,
+                                            video: freshRecommended,
                                             onSelectVideo: {
-                                                switchToVideo(recommended)
+                                                switchToVideo(freshRecommended)
                                             },
                                             onSelectAuthor: {
                                                 playerController.pause()
-                                                onSelectAuthor(recommended.authorName)
+                                                onSelectAuthor(freshRecommended.authorName)
                                             }
                                         )
                                     }
@@ -173,7 +180,11 @@ struct WatchView: View {
         .onAppear {
             playerController.load(source: liveVideo.source, autoplay: true)
             if recommendations.isEmpty {
-                recommendations = folderManager.randomRecommendations(excluding: liveVideo.id, limit: 15)
+                let nextRecs = folderManager.randomRecommendations(for: liveVideo, limit: 15)
+                recommendations = nextRecs
+                bindAutoAdvance(nextVideo: nextRecs.first)
+            } else {
+                bindAutoAdvance(nextVideo: recommendations.first)
             }
         }
         .onDisappear {
@@ -205,7 +216,7 @@ struct WatchView: View {
                     .lineLimit(isDescriptionExpanded ? nil : 2)
                     .multilineTextAlignment(.leading)
             } else {
-                Text("Описание отсутствует")
+                Text("Описание не найдено или ещё не загружено")
                     .font(.footnote)
                     .foregroundColor(OfflineTubeTheme.secondaryText)
             }
@@ -290,11 +301,23 @@ struct WatchView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Video Switching & Auto-Advance
+
     private func switchToVideo(_ video: VideoItem) {
-        currentVideo = video
+        let resolved = folderManager.video(withID: video.id) ?? video
+        currentVideo = resolved
         isDescriptionExpanded = false
-        playerController.load(source: video.source, autoplay: true)
-        recommendations = folderManager.randomRecommendations(excluding: video.id, limit: 15)
+        let nextRecs = folderManager.randomRecommendations(for: resolved, limit: 15)
+        recommendations = nextRecs
+        bindAutoAdvance(nextVideo: nextRecs.first)
+        playerController.load(source: resolved.source, autoplay: true)
+    }
+
+    private func bindAutoAdvance(nextVideo: VideoItem?) {
+        playerController.onPlaybackEnded = {
+            guard let nextVideo else { return }
+            switchToVideo(nextVideo)
+        }
     }
 }
 

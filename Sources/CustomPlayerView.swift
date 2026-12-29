@@ -25,7 +25,7 @@ enum OrientationManager {
     }
 }
 
-// MARK: - Pure AVPlayer + AVPlayerLayer Controller (Strictly 1.0x Rate)
+// MARK: - Pure AVPlayer + AVPlayerLayer Controller (Strictly 1.0x Rate, PhotoKit Direct Playback)
 
 @MainActor
 final class CustomPlayerController: ObservableObject {
@@ -37,6 +37,9 @@ final class CustomPlayerController: ObservableObject {
     @Published var isBuffering: Bool = false
     @Published var isScrubbing: Bool = false
 
+    /// Called when the current video finishes playing to the end (used for auto-advance in WatchView).
+    var onPlaybackEnded: (() -> Void)?
+
     private var timeObserverToken: Any?
     private var rateObservation: NSKeyValueObservation?
     private var statusObservation: NSKeyValueObservation?
@@ -44,6 +47,7 @@ final class CustomPlayerController: ObservableObject {
     private var endPlaybackObserver: NSObjectProtocol?
     private var currentSource: VideoSource?
     private var activePhotoRequestID: PHImageRequestID = PHInvalidImageRequestID
+    private var tempFallbackFileURL: URL?
 
     init() {
         self.player = AVPlayer()
@@ -56,6 +60,9 @@ final class CustomPlayerController: ObservableObject {
     deinit {
         if activePhotoRequestID != PHInvalidImageRequestID {
             PHImageManager.default().cancelImageRequest(activePhotoRequestID)
+        }
+        if let tempURL = tempFallbackFileURL {
+            try? FileManager.default.removeItem(at: tempURL)
         }
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
@@ -75,6 +82,20 @@ final class CustomPlayerController: ObservableObject {
         try? session.setActive(true)
     }
 
+    private func cancelPendingPhotoRequests() {
+        if activePhotoRequestID != PHInvalidImageRequestID {
+            PHImageManager.default().cancelImageRequest(activePhotoRequestID)
+            activePhotoRequestID = PHInvalidImageRequestID
+        }
+    }
+
+    private func cleanupTempFallbackFile() {
+        if let tempURL = tempFallbackFileURL {
+            try? FileManager.default.removeItem(at: tempURL)
+            tempFallbackFileURL = nil
+        }
+    }
+
     func load(source: VideoSource, autoplay: Bool = true) {
         if currentSource == source {
             if autoplay && !isPlaying {
@@ -83,10 +104,8 @@ final class CustomPlayerController: ObservableObject {
             return
         }
 
-        if activePhotoRequestID != PHInvalidImageRequestID {
-            PHImageManager.default().cancelImageRequest(activePhotoRequestID)
-            activePhotoRequestID = PHInvalidImageRequestID
-        }
+        cancelPendingPhotoRequests()
+        cleanupTempFallbackFile()
 
         currentSource = source
         currentTime = 0
@@ -108,20 +127,78 @@ final class CustomPlayerController: ObservableObject {
                 isBuffering = false
                 return
             }
+
             isBuffering = true
             let options = PHVideoRequestOptions()
             options.deliveryMode = .highQualityFormat
+            options.version = .current
             options.isNetworkAccessAllowed = true
 
             let requestedSource = source
-            activePhotoRequestID = PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { [weak self] avAsset, _, _ in
+            // Primary zero-copy playback directly from Photos library via requestPlayerItem
+            activePhotoRequestID = PHImageManager.default().requestPlayerItem(
+                forVideo: phAsset,
+                options: options
+            ) { [weak self] playerItem, info in
+                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
                 Task { @MainActor [weak self] in
-                    guard let self, self.currentSource == requestedSource else { return }
+                    guard let self, !isCancelled, self.currentSource == requestedSource else { return }
                     self.activePhotoRequestID = PHInvalidImageRequestID
-                    self.isBuffering = false
-                    guard let avAsset else { return }
-                    let item = AVPlayerItem(asset: avAsset)
+
+                    if let playerItem {
+                        self.isBuffering = false
+                        self.attach(playerItem: playerItem, autoplay: autoplay)
+                    } else {
+                        // Safe fallback via PHAssetResourceManager (e.g. if video is stored in iCloud)
+                        self.loadViaAssetResourceManagerFallback(
+                            asset: phAsset,
+                            requestedSource: requestedSource,
+                            autoplay: autoplay
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadViaAssetResourceManagerFallback(
+        asset: PHAsset,
+        requestedSource: VideoSource,
+        autoplay: Bool
+    ) {
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let videoResource = resources.first(where: { $0.type == .video || $0.type == .fullSizeVideo })
+                ?? resources.first else {
+            isBuffering = false
+            return
+        }
+
+        let ext = (videoResource.originalFilename as NSString).pathExtension
+        let safeExt = ext.isEmpty ? "mp4" : ext
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("offlinetube_icloud_\(UUID().uuidString).\(safeExt)")
+        tempFallbackFileURL = tempURL
+
+        let resourceOptions = PHAssetResourceRequestOptions()
+        resourceOptions.isNetworkAccessAllowed = true
+
+        PHAssetResourceManager.default().writeData(
+            for: videoResource,
+            toFile: tempURL,
+            options: resourceOptions
+        ) { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self, self.currentSource == requestedSource else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    return
+                }
+                self.isBuffering = false
+
+                if error == nil, FileManager.default.fileExists(atPath: tempURL.path) {
+                    let item = AVPlayerItem(url: tempURL)
                     self.attach(playerItem: item, autoplay: autoplay)
+                } else {
+                    self.cleanupTempFallbackFile()
                 }
             }
         }
@@ -153,6 +230,7 @@ final class CustomPlayerController: ObservableObject {
                 guard let self else { return }
                 self.isPlaying = false
                 self.player.pause()
+                self.onPlaybackEnded?()
             }
         }
 
@@ -343,7 +421,6 @@ struct CustomPlayerView: View {
                 .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                // Top bar (visible in fullscreen for title + quick exit)
                 if isFullscreen {
                     HStack(spacing: 12) {
                         Text(title)

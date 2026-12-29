@@ -27,7 +27,7 @@ struct VideoComment: Identifiable, Codable, Hashable {
     let publishedTime: String?
 }
 
-// MARK: - Imported Photo Library Reference (Persisted Offline)
+// MARK: - Imported Photo Library Reference (Persisted Offline — Only localIdentifier + filename)
 
 struct ImportedGalleryVideoRecord: Codable, Equatable, Hashable {
     let localIdentifier: String
@@ -42,7 +42,7 @@ struct VideoItem: Identifiable, Hashable {
     let id: String
     let source: VideoSource
     let fileName: String
-    let youtubeID: String?
+    var youtubeID: String?
     var title: String
     var authorName: String
     var authorURL: String?
@@ -63,6 +63,7 @@ struct VideoItem: Identifiable, Hashable {
 
     static func == (lhs: VideoItem, rhs: VideoItem) -> Bool {
         lhs.id == rhs.id &&
+        lhs.youtubeID == rhs.youtubeID &&
         lhs.title == rhs.title &&
         lhs.authorName == rhs.authorName &&
         lhs.descriptionText == rhs.descriptionText &&
@@ -98,6 +99,13 @@ struct CachedVideoMetadata: Codable, Equatable {
     let thumbnailFileName: String?
     let isHighResThumbnail: Bool?
     let updatedAt: Date
+}
+
+// MARK: - Persisted Cache Store (Supports v1 dictionary and v2 with title/file lookup map)
+
+struct PersistedMetadataStore: Codable {
+    var videosByID: [String: CachedVideoMetadata]
+    var videoIDByLookupKey: [String: String]
 }
 
 // MARK: - Optional videos.json Entry
@@ -174,48 +182,134 @@ struct YouTubeOEmbedResponse: Codable {
     }
 }
 
-// MARK: - YouTube ID Parser
+// MARK: - 3-Step YouTube Lookup Classifier (Step 1: URL -> Step 2: Bare/Embedded ID -> Step 3: Title Search)
+
+enum YouTubeLookupCandidate: Equatable {
+    case directURL(videoID: String)
+    case bareOrEmbeddedID(videoID: String, fallbackSearchTitle: String)
+    case titleSearch(query: String)
+}
 
 enum YouTubeIDParser {
     private static let idPattern = "[A-Za-z0-9_-]{11}"
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
 
-    static func extractVideoID(from fileName: String) -> String? {
-        let stem = (fileName as NSString).deletingPathExtension
-        let cleaned = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Strips `.mp4`, `.mov`, `.m4v` (or any path extension) cleanly from originalFilename.
+    static func stripVideoExtension(from fileName: String) -> String {
+        let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = (trimmed as NSString).pathExtension.lowercased()
+        if videoExtensions.contains(ext) || !ext.isEmpty {
+            return (trimmed as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
 
-        // 1. Exact 11-character YouTube ID filename (e.g. bJrEwFlmaq0.mp4)
-        if matchesExactID(cleaned) {
-            return cleaned
+    /// Cleans a filename stem into a readable search query / display title (replaces `_` with spaces).
+    static func cleanSearchTitle(from fileName: String) -> String {
+        let stem = stripVideoExtension(from: fileName)
+        let replaced = stem
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return replaced.isEmpty ? fileName : replaced
+    }
+
+    /// Classifies a filename strictly in 3-step priority:
+    /// 1) Direct YouTube URL (standard or escaped like `https_youtu.be_<ID>`)
+    /// 2) Bare 11-char ID or bracketed/hyphen-suffixed ID (`[ID]`, `(ID)`, `-ID`)
+    /// 3) Text title search on YouTube
+    static func classify(fileName: String) -> YouTubeLookupCandidate {
+        let stem = stripVideoExtension(from: fileName)
+        let cleanTitle = cleanSearchTitle(from: fileName)
+
+        // STEP 1: Direct YouTube URL (standard or filename-escaped)
+        if let urlID = extractIDFromDirectURL(in: stem) {
+            return .directURL(videoID: urlID)
         }
 
-        // 2. Known URL / separator patterns (supports https_youtu.be_ID, youtu.be/ID, watch?v=ID, v_ID, shorts/ID, embed/ID)
-        let patterns: [String] = [
-            #"(?:youtu\.be[/_]|youtube\.com[/_]shorts[/_]|youtube\.com[/_]embed[/_]|youtube\.com[/_]live[/_])([A-Za-z0-9_-]{11})(?:[^A-Za-z0-9_-]|$)"#,
-            #"(?:[?&_]v[=_])([A-Za-z0-9_-]{11})(?:[^A-Za-z0-9_-]|$)"#,
-            #"\[([A-Za-z0-9_-]{11})\]"#,
-            #"\(([A-Za-z0-9_-]{11})\)"#,
-            #"(?:^|[_\-\s])([A-Za-z0-9_-]{11})$"#
-        ]
+        // STEP 2: Bare 11-char Video ID or embedded in brackets / after hyphen
+        if let bareID = extractBareOrEmbeddedID(in: stem) {
+            return .bareOrEmbeddedID(videoID: bareID, fallbackSearchTitle: cleanTitle)
+        }
 
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
-                if let match = regex.firstMatch(in: cleaned, options: [], range: range),
-                   match.numberOfRanges > 1,
-                   let idRange = Range(match.range(at: 1), in: cleaned) {
-                    let candidate = String(cleaned[idRange])
-                    if matchesExactID(candidate) {
-                        return candidate
-                    }
-                }
+        // STEP 3: Title search query
+        return .titleSearch(query: cleanTitle)
+    }
+
+    /// Synchronous convenience extractor for Step 1 & Step 2 only.
+    static func extractVideoID(from fileName: String) -> String? {
+        switch classify(fileName: fileName) {
+        case .directURL(let id):
+            return id
+        case .bareOrEmbeddedID(let id, _):
+            return id
+        case .titleSearch:
+            return nil
+        }
+    }
+
+    static func youtubeWatchURL(for videoID: String) -> String {
+        "https://www.youtube.com/watch?v=\(videoID)"
+    }
+
+    static func fallbackTitle(from fileName: String) -> String {
+        cleanSearchTitle(from: fileName)
+    }
+
+    // MARK: - Private Step 1 & Step 2 Helpers
+
+    private static func extractIDFromDirectURL(in text: String) -> String? {
+        let urlPatterns: [String] = [
+            #"(?:youtu\.be[/_:+]|youtube\.com[/_]shorts[/_]|youtube\.com[/_]embed[/_]|youtube\.com[/_]live[/_])([A-Za-z0-9_-]{11})(?:[^A-Za-z0-9_-]|$)"#,
+            #"(?:youtube\.com[^\s]*?[?&_]v[=_])([A-Za-z0-9_-]{11})(?:[^A-Za-z0-9_-]|$)"#,
+            #"(?:[?&_]v[=_])([A-Za-z0-9_-]{11})(?:[^A-Za-z0-9_-]|$)"#
+        ]
+        for pattern in urlPatterns {
+            if let candidate = firstCapturedGroup(in: text, pattern: pattern), matchesExactID(candidate) {
+                return candidate
             }
+        }
+        return nil
+    }
+
+    private static func extractBareOrEmbeddedID(in text: String) -> String? {
+        // 2a. Entire stem is exactly 11 valid YouTube ID chars (e.g. bJrEwFlmaq0.mp4)
+        if matchesExactID(text) && isPlausibleYouTubeID(text, strictWordCheck: false) {
+            return text
+        }
+
+        // 2b. Bracketed IDs: [dQw4w9WgXcQ] or (dQw4w9WgXcQ)
+        let bracketPatterns = [
+            #"\[([A-Za-z0-9_-]{11})\]"#,
+            #"\(([A-Za-z0-9_-]{11})\)"#
+        ]
+        for pattern in bracketPatterns {
+            if let candidate = firstCapturedGroup(in: text, pattern: pattern), matchesExactID(candidate) {
+                return candidate
+            }
+        }
+
+        // 2c. Hyphen-suffixed yt-dlp style ID at end of filename: "Some Title-dQw4w9WgXcQ"
+        if let candidate = firstCapturedGroup(in: text, pattern: #"-([A-Za-z0-9_-]{11})$"#),
+           matchesExactID(candidate),
+           isPlausibleYouTubeID(candidate, strictWordCheck: true) {
+            return candidate
         }
 
         return nil
     }
 
-    static func youtubeWatchURL(for videoID: String) -> String {
-        "https://www.youtube.com/watch?v=\(videoID)"
+    private static func firstCapturedGroup(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              match.numberOfRanges > 1,
+              let idRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[idRange])
     }
 
     private static func matchesExactID(_ value: String) -> Bool {
@@ -225,13 +319,23 @@ enum YouTubeIDParser {
         return regex?.firstMatch(in: value, options: [], range: range) != nil
     }
 
-    static func fallbackTitle(from fileName: String) -> String {
-        let stem = (fileName as NSString).deletingPathExtension
-        let replaced = stem
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: "  ", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return replaced.isEmpty ? fileName : replaced
+    /// Avoids misclassifying plain English words (like "PlayStation") after a hyphen as a YouTube ID
+    /// while still accepting real 11-char IDs (and any false positive in Step 2 also falls back to Step 3).
+    private static func isPlausibleYouTubeID(_ value: String, strictWordCheck: Bool) -> Bool {
+        guard !strictWordCheck else {
+            let hasDigit = value.rangeOfCharacter(from: .decimalDigits) != nil
+            let hasSymbol = value.contains("_") || value.contains("-")
+            let uppercaseCount = value.filter(\.isUppercase).count
+            let lowercaseCount = value.filter(\.isLowercase).count
+            // Real YouTube IDs almost always contain digits, symbols, or non-TitleCase mixed casing
+            if hasDigit || hasSymbol { return true }
+            return uppercaseCount >= 2 && lowercaseCount >= 2 && !value.first!.isUppercase
+        }
+        // Reject obvious camera default names like IMG_1234567 (no, 11 chars can be IMG_0001234 -> keep cautious)
+        if value.uppercased().hasPrefix("IMG_") || value.uppercased().hasPrefix("VID_") || value.uppercased().hasPrefix("MOV_") {
+            return false
+        }
+        return true
     }
 }
 
