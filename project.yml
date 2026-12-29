@@ -41,7 +41,8 @@ targets:
         UIUserInterfaceStyle: Dark
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSPhotoLibraryUsageDescription: "OfflineTube использует доступ к Галерее для импорта ваших видео, чтения их оригинальных имён файлов и загрузки обложек, описаний и комментариев."
+        NSPhotoLibraryUsageDescription: "OfflineTube использует доступ к Галерее для автоматической загрузки ваших видео, чтения их оригинальных имён файлов и загрузки обложек, описаний и комментариев."
+        NSPhotoLibraryAddUsageDescription: "OfflineTube использует доступ к Галерее, если вы захотите сохранить скачанное с YouTube видео в Фото."
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
